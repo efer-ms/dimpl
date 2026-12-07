@@ -5,7 +5,8 @@ use std::time::{Duration, Instant};
 
 use dimpl::SrtpProfile;
 use openssl::dh::Dh;
-use openssl::ssl::{Ssl, SslContext, SslContextBuilder, SslMethod, SslOptions, SslVerifyMode};
+use openssl::ssl::{Ssl, SslContext, SslContextBuilder, SslMethod, SslOptions};
+use openssl::ssl::{SslVerifyMode, SslVersion};
 
 use super::cert::OsslDtlsCert;
 use super::io_buf::IoBuffer;
@@ -81,6 +82,11 @@ impl OsslDtlsImpl {
     /// Override the default MTU. Must be called before the handshake starts.
     pub fn set_mtu(&mut self, mtu: u32) -> Result<(), CryptoError> {
         self.tls.set_mtu(mtu)
+    }
+
+    /// Limit the protocol version before the handshake starts.
+    pub fn set_max_proto_version(&mut self, version: SslVersion) -> Result<(), CryptoError> {
+        self.tls.set_max_proto_version(version)
     }
 
     pub fn is_active(&self) -> Option<bool> {

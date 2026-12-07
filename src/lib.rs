@@ -15,7 +15,7 @@
 //! - **DTLS 1.0**
 //! - **Async** (the crate is Sans‑IO and event‑loop agnostic)
 //! - **no_std** (at least not without allocation)
-//! - **RSA**
+//! - **RSA identities and RSA server authentication** (RSA client certificates are accepted in DTLS 1.2)
 //! - **DHE**
 //!
 //! ## Version selection
@@ -56,7 +56,11 @@
 //!   `ConfigBuilder::algorithm_preference` to `AlgorithmPreference::PreferClient`
 //!   to follow the client's order instead. `ConfigBuilder` can set the order of
 //!   each list; suites and groups otherwise follow the crypto provider.
-//! - **Signatures**: ECDSA P‑256/SHA‑256, ECDSA P‑384/SHA‑384
+//! - **Signatures**: ECDSA P‑256/SHA‑256, ECDSA P‑384/SHA‑384;
+//!   RSA PKCS#1 v1.5 client certificate verification with SHA-256/SHA-384 and 2048-8192-bit keys
+//!   (DTLS 1.2 only).
+//!   Local identities must use ECDSA. Both providers accept RSA client certificates with ECDHE_ECDSA suites,
+//!   but reject RSA private keys and do not support RSA server authentication.
 //! - **DTLS‑SRTP**: Exports keying material for `SRTP_AEAD_AES_256_GCM`,
 //!   `SRTP_AEAD_AES_128_GCM`, and `SRTP_AES128_CM_SHA1_80` ([RFC 5764], [RFC 7714]).
 //! - **Extended Master Secret** ([RFC 7627]) is negotiated and enforced (DTLS 1.2).

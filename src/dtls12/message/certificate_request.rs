@@ -105,11 +105,16 @@ impl CertificateRequest {
         }
     }
 
-    /// Checks if the CertificateRequest supports a specific hash algorithm
-    pub fn supports_hash_algorithm(&self, hash_algorithm: super::HashAlgorithm) -> bool {
-        self.supported_signature_algorithms
-            .iter()
-            .any(|algo| algo.hash == hash_algorithm)
+    /// Check whether the request permits our ECDSA identity and hash.
+    pub fn supports_ecdsa_signature(&self, hash_algorithm: super::HashAlgorithm) -> bool {
+        self.certificate_types
+            .contains(&ClientCertificateType::ECDSA_SIGN)
+            && self
+                .supported_signature_algorithms
+                .contains(&SignatureAndHashAlgorithm::new(
+                    hash_algorithm,
+                    super::SignatureAlgorithm::ECDSA,
+                ))
     }
 }
 
@@ -135,11 +140,11 @@ mod test {
     ];
 
     #[test]
-    fn filters_unsupported_rsa_signature_algorithm() {
+    fn roundtrip_rsa_signature_algorithm() {
         // Parse the message with base_offset 0
         let (rest, parsed) = CertificateRequest::parse(MESSAGE, 0).unwrap();
         assert!(rest.is_empty());
-        assert_eq!(parsed.supported_signature_algorithms.len(), 1);
+        assert_eq!(parsed.supported_signature_algorithms.len(), 2);
         assert_eq!(
             parsed.supported_signature_algorithms[0],
             SignatureAndHashAlgorithm::new(
@@ -148,21 +153,37 @@ mod test {
             )
         );
 
-        // Serialization must not re-advertise the filtered RSA algorithm.
         let mut serialized = Buf::new();
         parsed.serialize(MESSAGE, &mut serialized);
-        let expected = [
-            0x01, // Certificate types length (1 byte)
-            0x40, // Certificate type: ECDSA_SIGN
-            0x00, 0x02, // Signature algorithms length (2 bytes = 1 algorithm)
-            0x04, 0x03, // SHA256/ECDSA
-            0x00, 0x0C, // Certificate authorities length
-            0x00, 0x04, // Distinguished name 1 length
-            0x01, 0x02, 0x03, 0x04, // Distinguished name 1 data
-            0x00, 0x04, // Distinguished name 2 length
-            0x05, 0x06, 0x07, 0x08, // Distinguished name 2 data
-        ];
-        assert_eq!(&*serialized, expected);
+        assert_eq!(&*serialized, MESSAGE);
+    }
+
+    #[test]
+    fn rsa_request_does_not_authorize_an_ecdsa_identity() {
+        use super::super::{HashAlgorithm, SignatureAlgorithm};
+
+        let mut types = CertificateTypeVec::new();
+        types.push(ClientCertificateType::RSA_SIGN);
+        let mut algorithms = SignatureAndHashAlgorithmVec::new();
+        algorithms.push(SignatureAndHashAlgorithm::new(
+            HashAlgorithm::SHA256,
+            SignatureAlgorithm::RSA,
+        ));
+        let mut request = CertificateRequest::new(types, algorithms, ArrayVec::new());
+        assert!(!request.supports_ecdsa_signature(HashAlgorithm::SHA256));
+
+        request
+            .certificate_types
+            .push(ClientCertificateType::ECDSA_SIGN);
+        assert!(!request.supports_ecdsa_signature(HashAlgorithm::SHA256));
+        request
+            .supported_signature_algorithms
+            .push(SignatureAndHashAlgorithm::new(
+                HashAlgorithm::SHA384,
+                SignatureAlgorithm::ECDSA,
+            ));
+        assert!(!request.supports_ecdsa_signature(HashAlgorithm::SHA256));
+        assert!(request.supports_ecdsa_signature(HashAlgorithm::SHA384));
     }
 
     #[test]
@@ -170,7 +191,7 @@ mod test {
         // Message with unsupported certificate types and signature algorithms
         let message_with_unsupported: &[u8] = &[
             0x03, // Certificate types length (3 bytes)
-            0x01, // RSA_SIGN (unsupported, filtered)
+            0x01, // RSA_SIGN (supported)
             0x40, // ECDSA_SIGN (supported)
             0x02, // DSS_SIGN (unsupported, filtered)
             0x00, 0x06, // Signature algorithms length (6 bytes = 3 algorithms)
@@ -184,9 +205,10 @@ mod test {
         assert!(rest.is_empty());
 
         // Only supported types should remain
-        assert_eq!(parsed.certificate_types.len(), 1);
+        assert_eq!(parsed.certificate_types.len(), 2);
+        assert_eq!(parsed.certificate_types[0], ClientCertificateType::RSA_SIGN);
         assert_eq!(
-            parsed.certificate_types[0],
+            parsed.certificate_types[1],
             ClientCertificateType::ECDSA_SIGN
         );
 

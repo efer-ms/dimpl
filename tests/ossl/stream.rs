@@ -3,7 +3,7 @@ use std::{io, mem};
 
 use openssl::hash::MessageDigest;
 use openssl::srtp::SrtpProfileId;
-use openssl::ssl::{HandshakeError, MidHandshakeSslStream, Ssl, SslStream};
+use openssl::ssl::{HandshakeError, MidHandshakeSslStream, Ssl, SslStream, SslVersion};
 
 use super::{CryptoError, Fingerprint, SrtpProfile};
 
@@ -65,6 +65,13 @@ where
             panic!("set_mtu must be called before the handshake");
         };
         Ok(ssl.set_mtu(mtu)?)
+    }
+
+    pub fn set_max_proto_version(&mut self, version: SslVersion) -> Result<(), CryptoError> {
+        let State::Init(ssl, _) = &mut self.state else {
+            panic!("set_max_proto_version must be called before the handshake");
+        };
+        Ok(ssl.set_max_proto_version(Some(version))?)
     }
 
     pub fn complete_handshake_until_block(&mut self) -> Result<bool, CryptoError> {

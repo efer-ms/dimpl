@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use dimpl::certificate::generate_self_signed_certificate;
+use dimpl::crypto::SignatureAlgorithm;
 use dimpl::{AlgorithmPreference, Config, Dtls, Error, NamedGroup, SecurityError};
 
 use crate::common::*;
@@ -133,8 +134,9 @@ fn first_suite(config: &Config, dtls13: bool) -> u16 {
     } else {
         config
             .dtls12_cipher_suites()
-            .next()
-            .map(|cs| cs.suite().as_u16())
+            .map(|cs| cs.suite())
+            .find(|suite| suite.signature_algorithm() == Some(SignatureAlgorithm::ECDSA))
+            .map(|suite| suite.as_u16())
     };
     suite.expect("cipher suite")
 }

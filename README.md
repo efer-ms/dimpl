@@ -8,16 +8,18 @@ datagrams, poll for outgoing records or timers, and wire up certificate
 verification and SRTP key export yourself.
 
 ## Goals
-- **DTLS 1.2 and 1.3**: Implements the DTLS handshake and record layer used by WebRTC.
+- **DTLS 1.2 and 1.3**: Implements the DTLS handshake and record layer used by
+  WebRTC.
 - **Safety**: `forbid(unsafe_code)` throughout the crate.
 - **Minimal Rust‑only deps**: Uses small, well‑maintained Rust crypto crates.
-- **Low overhead**: Tight control over allocations and buffers; Sans‑IO integration.
+- **Low overhead**: Tight control over allocations and buffers; Sans‑IO
+  integration.
 
 ### Non‑goals
 - **DTLS 1.0**
 - **Async** (the crate is Sans‑IO and event‑loop agnostic)
 - **no_std** (at least not without allocation)
-- **RSA**
+- **RSA identities and RSA server authentication** (RSA client certificates are accepted in DTLS 1.2)
 - **DHE**
 
 ### Version selection
@@ -26,9 +28,8 @@ Four constructors control which DTLS version is used:
 - [`Dtls::new_12`][new_12] — explicit DTLS 1.2 (certificate‑based)
 - [`Dtls::new_12_psk`][new_12_psk] — explicit DTLS 1.2 (PSK, no certificates)
 - [`Dtls::new_13`][new_13] — explicit DTLS 1.3
-- [`Dtls::new_auto`][new_auto] — auto‑sense: the first
-  incoming ClientHello determines the version (based on the
-  `supported_versions` extension)
+- [`Dtls::new_auto`][new_auto] — auto‑sense: the first incoming ClientHello
+  determines the version (based on the `supported_versions` extension)
 
 ## Cryptography surface
 - **Cipher suites (TLS 1.2 over DTLS)**
@@ -44,46 +45,48 @@ Four constructors control which DTLS version is used:
   - `TLS_CHACHA20_POLY1305_SHA256`
 - **AEAD**: AES‑GCM 128/256, ChaCha20‑Poly1305 (no CBC/EtM modes).
 - **Key exchange**: ECDHE (P‑256/P‑384), X25519
-- **Post-quantum key exchange**: Both built-in providers support
-  X25519MLKEM768 for DTLS 1.3. Explicit DTLS 1.3 clients send their
-  preferred share immediately, fragmenting the ClientHello as needed. Auto
-  clients send a classical share and offer the hybrid group for
-  HelloRetryRequest. Servers select a group by algorithm preference (below)
-  and request its share if the client did not send one, even if another
-  share is ready. An explicit `ConfigBuilder::kx_groups` list sets this
-  endpoint's order; omitting the hybrid group disables it. Certificate
-  signatures remain ECDSA.
+- **Post-quantum key exchange**: Both built-in providers support X25519MLKEM768
+  for DTLS 1.3. Explicit DTLS 1.3 clients send their preferred share
+  immediately, fragmenting the ClientHello as needed. Auto clients send a
+  classical share and offer the hybrid group for HelloRetryRequest. Servers
+  select a group by algorithm preference (below) and request its share if the
+  client did not send one, even if another share is ready. An explicit
+  `ConfigBuilder::kx_groups` list sets this endpoint's order; omitting the
+  hybrid group disables it. DTLS 1.3 authentication remains ECDSA.
 - **Algorithm preference**: Servers select the first cipher suite, key exchange
   group and SRTP profile in their own order that the client offers. Set
   `ConfigBuilder::algorithm_preference` to `AlgorithmPreference::PreferClient`
   to follow the client's order instead. `ConfigBuilder` can set the order of
   each list; suites and groups otherwise follow the crypto provider.
-- **Signatures**: ECDSA P‑256/SHA‑256, ECDSA P‑384/SHA‑384
+- **Signatures**: ECDSA P‑256/SHA‑256, ECDSA P‑384/SHA‑384;
+  RSA PKCS#1 v1.5 client certificate verification with SHA-256/SHA-384 and
+  2048-8192-bit keys (DTLS 1.2 only). Local identities must use ECDSA. Both
+  providers accept RSA client certificates with ECDHE_ECDSA suites, but reject
+  RSA private keys and do not support RSA server authentication.
 - **DTLS‑SRTP**: Exports keying material for `SRTP_AEAD_AES_256_GCM`,
-  `SRTP_AEAD_AES_128_GCM`, and `SRTP_AES128_CM_SHA1_80` ([RFC 5764], [RFC 7714]).
+  `SRTP_AEAD_AES_128_GCM`, and `SRTP_AES128_CM_SHA1_80` ([RFC 5764],
+  [RFC 7714]).
 - **Extended Master Secret** ([RFC 7627]) is negotiated and enforced (DTLS 1.2).
 
 ### Certificate model
-Use `ConfigBuilder::intermediates` to send a chain in issuer order after the leaf.
-The peer receives one `Output::Intermediate` per intermediate in reverse wire
-order, followed by
-[`Output::PeerCert`][peer_cert] with the peer's leaf
-certificate (DER). The crate uses that certificate to verify DTLS
-handshake messages, but it does not perform any PKI validation. Your
-application is responsible for validating the peer certificate according to
-your policy (fingerprint, chain building, name/EKU checks, pinning, etc.).
+Use `ConfigBuilder::intermediates` to send a chain in issuer order after the
+leaf. The peer receives one `Output::Intermediate` per intermediate in reverse
+wire order, followed by [`Output::PeerCert`][peer_cert] with the peer's leaf
+certificate (DER). The crate uses that certificate to verify DTLS handshake
+messages, but it does not perform any PKI validation. Your application is
+responsible for validating the peer certificate according to your policy
+(fingerprint, chain building, name/EKU checks, pinning, etc.).
 
 ### Sans‑IO integration model
 Drive the engine with three calls:
-- [`Dtls::handle_packet`][handle_packet] — feed an entire
-  received UDP datagram.
-- [`Dtls::poll_output`][poll_output] — drain pending output:
-  DTLS records, timers, events.
-- [`Dtls::handle_timeout`][handle_timeout] — trigger
-  retransmissions/time‑based progress.
+- [`Dtls::handle_packet`][handle_packet] — feed an entire received UDP datagram.
+- [`Dtls::poll_output`][poll_output] — drain pending output: DTLS records,
+  timers, events.
+- [`Dtls::handle_timeout`][handle_timeout] — trigger retransmissions/time‑based
+  progress.
 
-The output is an [`Output`][output] enum with borrowed
-references into your provided buffer:
+The output is an [`Output`][output] enum with borrowed references into your
+provided buffer:
 - `Packet(&[u8])`: send on your UDP socket
 - `BufferTooSmall { needed }`: resize the poll buffer and retry
 - `Timeout(Instant)`: schedule a timer and call `handle_timeout` at/after it
@@ -96,20 +99,19 @@ references into your provided buffer:
 
 ## Error handling
 
-Every `Error` returned by the public API
-([`handle_packet`][handle_packet], [`handle_timeout`][handle_timeout],
-`send_application_data`, and `close`) is **fatal**: the connection is no
-longer usable and must be thrown away. The engine has no recoverable
-error states, so the correct response is always to drop the `Dtls`
-instance — and start a fresh handshake if you still need a connection.
-
-Transient, non‑fatal conditions inherent to running over an unreliable
-transport — malformed datagrams, replayed or out‑of‑window records, and
-other parser noise — are handled internally and never surface as an
-`Error`. Such packets are discarded (logged at `debug!`) while the
-connection keeps running. You therefore never need to distinguish
-"retry" from "give up": a returned `Error` always means give up on this
+Every `Error` returned by the public API ([`handle_packet`][handle_packet],
+[`handle_timeout`][handle_timeout], `send_application_data`, and `close`) is
+**fatal**: the connection is no longer usable and must be thrown away. The
+engine has no recoverable error states, so the correct response is always to
+drop the `Dtls` instance — and start a fresh handshake if you still need a
 connection.
+
+Transient, non‑fatal conditions inherent to running over an unreliable transport
+— malformed datagrams, replayed or out‑of‑window records, and other parser noise
+— are handled internally and never surface as an `Error`. Such packets are
+discarded (logged at `debug!`) while the connection keeps running. You therefore
+never need to distinguish "retry" from "give up": a returned `Error` always
+means give up on this connection.
 
 ## Example (Sans‑IO loop)
 
@@ -226,7 +228,8 @@ dtls.set_active(true); // client role
 Rust 1.89.0
 
 #### Status
-- Session resumption is not implemented (WebRTC does a full handshake on ICE restart).
+- Session resumption is not implemented (WebRTC does a full handshake on ICE
+  restart).
 - Renegotiation is not implemented (WebRTC does full restart).
 
 [new_12]: https://docs.rs/dimpl/latest/dimpl/struct.Dtls.html#method.new_12

@@ -586,7 +586,7 @@ impl State {
                 .engine
                 .crypto_context()
                 .private_key_supported_hash_algorithms(),
-        );
+        )?;
 
         debug!(
             "ServerKeyExchange params: group={:?}, signature_alg={:?}",
@@ -1412,9 +1412,7 @@ fn handshake_serialize_certificate_request(
     body: &mut Buf,
     sig_algs: &SignatureAndHashAlgorithmVec,
 ) -> Result<(), Error> {
-    // Only advertise ECDSA_SIGN (the only supported client cert type)
-    let mut cert_types = CertificateTypeVec::new();
-    cert_types.push(ClientCertificateType::ECDSA_SIGN);
+    let cert_types = CertificateTypeVec::from(*ClientCertificateType::supported());
 
     // If intersection is empty (e.g., client didn't advertise), fall back to our supported set
     // Build the selected list with the capacity expected by CertificateRequest
@@ -1443,7 +1441,7 @@ fn select_ske_signature_algorithm(
     our_sig: SignatureAlgorithm,
     our_hash: HashAlgorithm,
     supported_hashes: &[HashAlgorithm],
-) -> SignatureAndHashAlgorithm {
+) -> Result<SignatureAndHashAlgorithm, Error> {
     // Our order: the key's native hash first, then the other
     let hash_pref = match our_hash {
         HashAlgorithm::SHA384 => [HashAlgorithm::SHA384, HashAlgorithm::SHA256],
@@ -1456,12 +1454,15 @@ fn select_ske_signature_algorithm(
             .filter(|h| supported_hashes.contains(h));
         let ours = hashes.map(|h| SignatureAndHashAlgorithm::new(h, our_sig));
         if let Some(chosen) = preference.select(list, ours) {
-            return chosen;
+            return Ok(chosen);
         }
+    } else {
+        return Ok(SignatureAndHashAlgorithm::new(our_hash, our_sig));
     }
 
-    // Fallback: use the key's native hash
-    SignatureAndHashAlgorithm::new(our_hash, our_sig)
+    Err(Error::CryptoError(
+        crate::CryptoError::SignatureAlgorithmNotOfferedByClient,
+    ))
 }
 
 fn select_certificate_request_sig_algs(
@@ -1609,21 +1610,57 @@ mod tests {
         let both = [SHA256, SHA384];
         assert_eq!(
             select(AlgorithmPreference::PreferClient, &both),
-            ecdsa(SHA384)
+            Ok(ecdsa(SHA384))
         );
         assert_eq!(
             select(AlgorithmPreference::PreferServer, &both),
-            ecdsa(SHA256)
+            Ok(ecdsa(SHA256))
         );
         // A key that only signs with its native hash limits either preference.
         assert_eq!(
             select(AlgorithmPreference::PreferClient, &[SHA256]),
-            ecdsa(SHA256)
+            Ok(ecdsa(SHA256))
         );
     }
 
     #[test]
-    fn certificate_request_does_not_select_rsa_signatures() {
+    fn server_signature_respects_client_algorithms() {
+        let ecdsa_sha384 =
+            SignatureAndHashAlgorithm::new(HashAlgorithm::SHA384, SignatureAlgorithm::ECDSA);
+        let mut client = SignatureAndHashAlgorithmVec::new();
+        client.push(ecdsa_sha384);
+        assert_eq!(
+            select_ske_signature_algorithm(
+                AlgorithmPreference::default(),
+                Some(&client),
+                SignatureAlgorithm::ECDSA,
+                HashAlgorithm::SHA256,
+                &[HashAlgorithm::SHA256, HashAlgorithm::SHA384],
+            )
+            .expect("select offered ECDSA hash"),
+            ecdsa_sha384,
+        );
+        client.clear();
+        client.push(SignatureAndHashAlgorithm::new(
+            HashAlgorithm::SHA256,
+            SignatureAlgorithm::RSA,
+        ));
+        assert_eq!(
+            select_ske_signature_algorithm(
+                AlgorithmPreference::default(),
+                Some(&client),
+                SignatureAlgorithm::ECDSA,
+                HashAlgorithm::SHA256,
+                &[HashAlgorithm::SHA256, HashAlgorithm::SHA384],
+            ),
+            Err(Error::CryptoError(
+                crate::CryptoError::SignatureAlgorithmNotOfferedByClient
+            )),
+        );
+    }
+
+    #[test]
+    fn certificate_request_selects_rsa_and_ecdsa_signatures() {
         let mut client = SignatureAndHashAlgorithmVec::new();
         client.push(SignatureAndHashAlgorithm::new(
             HashAlgorithm::SHA256,
@@ -1636,13 +1673,14 @@ mod tests {
 
         let selected = select_certificate_request_sig_algs(Some(&client));
 
-        assert_eq!(selected.len(), 1);
+        assert_eq!(selected.len(), 2);
         assert_eq!(selected[0].signature, SignatureAlgorithm::ECDSA);
         assert_eq!(selected[0].hash, HashAlgorithm::SHA256);
+        assert_eq!(selected[1].signature, SignatureAlgorithm::RSA);
     }
 
     #[test]
-    fn certificate_request_rejects_rsa_only_signatures() {
+    fn certificate_request_accepts_rsa_only_signatures() {
         let mut client = SignatureAndHashAlgorithmVec::new();
         client.push(SignatureAndHashAlgorithm::new(
             HashAlgorithm::SHA256,
@@ -1651,6 +1689,6 @@ mod tests {
 
         let selected = select_certificate_request_sig_algs(Some(&client));
 
-        assert!(selected.is_empty());
+        assert_eq!(selected.as_slice(), client.as_slice());
     }
 }
