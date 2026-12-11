@@ -8,6 +8,8 @@ use p256::NistP256;
 use p384::NistP384;
 use p384::elliptic_curve::Generate;
 use pkcs8::{DecodePrivateKey, EncodePrivateKey};
+use rsa::pkcs1::DecodeRsaPublicKey;
+use rsa::traits::PublicKeyParts;
 use spki::ObjectIdentifier;
 use x509_cert::Certificate as X509Certificate;
 
@@ -231,13 +233,39 @@ impl SignatureVerifier for RustCryptoSignatureVerifier {
         hash_alg: HashAlgorithm,
         sig_alg: SignatureAlgorithm,
     ) -> Result<(), CryptoError> {
-        if sig_alg != SignatureAlgorithm::ECDSA {
+        if sig_alg != SignatureAlgorithm::ECDSA && sig_alg != SignatureAlgorithm::RSA {
             return Err(CryptoError::UnsupportedSignatureAlgorithm(sig_alg));
         }
 
         let cert =
             X509Certificate::from_der(cert_der).map_err(|_| CryptoError::CertificateParseFailed)?;
         let spki = cert.tbs_certificate().subject_public_key_info();
+
+        if sig_alg == SignatureAlgorithm::RSA {
+            if spki.algorithm.oid != ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.1") {
+                return Err(CryptoError::UnsupportedPublicKeyAlgorithm);
+            }
+            let bytes = spki
+                .subject_public_key
+                .as_bytes()
+                .ok_or(CryptoError::InvalidSubjectPublicKey)?;
+            let key = rsa::PublicKey::from_pkcs1_der(bytes)
+                .map_err(|_| CryptoError::InvalidSubjectPublicKey)?;
+            if !(2048..=8192).contains(&key.n().bit_width()) {
+                return Err(CryptoError::InvalidSubjectPublicKey);
+            }
+            return match hash_alg {
+                HashAlgorithm::SHA256 => key.pkcs1v15_verify::<sha2::Sha256>(data, signature),
+                HashAlgorithm::SHA384 => key.pkcs1v15_verify::<sha2::Sha384>(data, signature),
+                _ => {
+                    return Err(CryptoError::UnsupportedSignaturePair {
+                        signature: sig_alg,
+                        hash: hash_alg,
+                    });
+                }
+            }
+            .map_err(|_| CryptoError::OperationFailed(CryptoOperation::VerifySignature));
+        }
 
         const OID_EC_PUBLIC_KEY: ObjectIdentifier =
             ObjectIdentifier::new_unwrap("1.2.840.10045.2.1");
