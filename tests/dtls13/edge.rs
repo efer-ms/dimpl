@@ -2105,3 +2105,211 @@ fn dtls13_half_closed_local_no_ack() {
         "Client in HalfClosedLocal should not send any packets"
     );
 }
+
+/// Regression for #213: with a fragmented server flight and a middle datagram
+/// dropped, a zero-floor timer driver must not busy-loop on handshake ACKs.
+#[test]
+fn handshake_ack_gap_does_not_busy_loop() {
+    // Fragment an ordinary certificate flight without requiring a separate crypto backend.
+    let cfg = |seed| {
+        Arc::new(
+            Config::builder()
+                .mtu(220)
+                .kx_groups(&[dimpl::NamedGroup::X25519])
+                .use_server_cookie(false)
+                .dangerously_set_rng_seed(seed)
+                .build()
+                .expect("fragmented-flight configuration"),
+        )
+    };
+    let t0 = Instant::now();
+    let mut client = Dtls::new_13(
+        cfg(1),
+        generate_self_signed_certificate().expect("client certificate"),
+        t0,
+    );
+    let mut server = Dtls::new_13(
+        cfg(2),
+        generate_self_signed_certificate().expect("server certificate"),
+        t0,
+    );
+    client.set_active(true);
+    server.set_active(false);
+    let mut endpoints = [client, server];
+    let mut now = t0;
+    let mut buf = [0; 2048];
+    let mut server_sent = 0usize;
+    let mut connected = [false; 2];
+    let mut timeouts = [t0; 2];
+    let mut packets = std::collections::VecDeque::<(usize, Vec<u8>)>::new();
+    // Keep ServerHello but lose a middle protected record.
+    let drop_index = 1usize;
+
+    for step in 0..2000 {
+        assert!(step < 1999, "fragmented-flight driver did not finish");
+        if now >= t0 + Duration::from_millis(500) {
+            break;
+        }
+        let delivery = packets.pop_front();
+        for (side, endpoint) in endpoints.iter_mut().enumerate() {
+            if let Some((target, packet)) = &delivery
+                && *target == side
+            {
+                endpoint
+                    .handle_packet(packet)
+                    .expect("deliver flight record");
+            } else if timeouts[side] <= now {
+                endpoint.handle_timeout(now).expect("flight timeout");
+            } else {
+                continue;
+            }
+            for poll in 0..100 {
+                match endpoint.poll_output(&mut buf) {
+                    Output::Packet(packet) => {
+                        assert!(packet.len() <= 220, "datagram exceeds configured MTU");
+                        if side == 0 || server_sent != drop_index {
+                            packets.push_back((1 - side, packet.to_vec()));
+                        }
+                        if side == 1 {
+                            server_sent += 1;
+                        }
+                    }
+                    Output::Timeout(at) => {
+                        timeouts[side] = at;
+                        break;
+                    }
+                    Output::Connected => connected[side] = true,
+                    Output::BufferTooSmall { .. } => panic!("unexpected short output buffer"),
+                    _ => {}
+                }
+                assert!(poll < 99, "polling did not reach Timeout");
+            }
+        }
+        if connected.iter().all(|connected| *connected) {
+            break;
+        }
+        if packets.is_empty() {
+            let next = timeouts[0].min(timeouts[1]);
+            assert!(next > now, "same-instant handshake ACK timer loop");
+            now = next;
+        }
+    }
+
+    assert!(
+        connected.iter().all(|connected| *connected),
+        "both peers should connect through selective recovery before the initial RTO, without spinning"
+    );
+}
+
+#[test]
+fn client_flight_fragment_loss_recovers_via_partial_ack() {
+    for drop_index in [0usize, 1] {
+        let cfg = |seed| {
+            Arc::new(
+                Config::builder()
+                    .mtu(220)
+                    .kx_groups(&[dimpl::NamedGroup::X25519])
+                    .use_server_cookie(false)
+                    .dangerously_set_rng_seed(seed)
+                    .build()
+                    .expect("fragmented-flight configuration"),
+            )
+        };
+        let t0 = Instant::now();
+        let mut client = Dtls::new_13(
+            cfg(1),
+            generate_self_signed_certificate().expect("client certificate"),
+            t0,
+        );
+        let mut server = Dtls::new_13(
+            cfg(2),
+            generate_self_signed_certificate().expect("server certificate"),
+            t0,
+        );
+        client.set_active(true);
+        server.set_active(false);
+        let mut endpoints = [client, server];
+        let mut now = t0;
+        let mut buf = [0; 2048];
+        let mut client_protected_sent = 0usize;
+        let mut dropped_client_protected = false;
+        let mut connected = [false; 2];
+        let mut timeouts = [t0; 2];
+        let mut packets = std::collections::VecDeque::<(usize, Vec<u8>)>::new();
+        let mut same_instant_ticks = 0usize;
+
+        for step in 0..2000 {
+            assert!(step < 1999, "client-flight recovery driver did not finish");
+            if now >= t0 + Duration::from_millis(500) {
+                break;
+            }
+            let delivery = packets.pop_front();
+            for (side, endpoint) in endpoints.iter_mut().enumerate() {
+                if let Some((target, packet)) = &delivery
+                    && *target == side
+                {
+                    endpoint
+                        .handle_packet(packet)
+                        .expect("deliver flight record");
+                } else if timeouts[side] <= now {
+                    endpoint.handle_timeout(now).expect("flight timeout");
+                } else {
+                    continue;
+                }
+                for poll in 0..100 {
+                    match endpoint.poll_output(&mut buf) {
+                        Output::Packet(packet) => {
+                            assert!(packet.len() <= 220, "datagram exceeds configured MTU");
+                            let is_client_protected =
+                                side == 0 && !packet.is_empty() && (packet[0] & 0xE0) == 0x20;
+                            if is_client_protected {
+                                let drop_this = client_protected_sent == drop_index;
+                                client_protected_sent += 1;
+                                if drop_this {
+                                    dropped_client_protected = true;
+                                    continue;
+                                }
+                            }
+                            packets.push_back((1 - side, packet.to_vec()));
+                        }
+                        Output::Timeout(at) => {
+                            timeouts[side] = at;
+                            break;
+                        }
+                        Output::Connected => connected[side] = true,
+                        Output::BufferTooSmall { .. } => panic!("unexpected short output buffer"),
+                        _ => {}
+                    }
+                    assert!(poll < 99, "polling did not reach Timeout");
+                }
+            }
+            if connected.iter().all(|connected| *connected) {
+                break;
+            }
+            if packets.is_empty() {
+                let next = timeouts[0].min(timeouts[1]);
+                if next > now {
+                    now = next;
+                    same_instant_ticks = 0;
+                } else {
+                    // A gap schedules an immediate (0-delay) ACK for `now`; firing
+                    // `handle_timeout(now)` must flush it and move the timer forward.
+                    same_instant_ticks += 1;
+                    assert!(
+                        same_instant_ticks <= 2,
+                        "same-instant handshake ACK timer loop"
+                    );
+                }
+            }
+        }
+
+        assert!(
+            dropped_client_protected && client_protected_sent >= 2,
+            "client final flight must be fragmented across multiple protected datagrams (drop_index={drop_index})"
+        );
+        assert!(
+            connected.iter().all(|connected| *connected),
+            "both peers should connect before the initial 1s RTO after losing client-flight datagram {drop_index}"
+        );
+    }
+}

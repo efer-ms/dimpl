@@ -1,5 +1,6 @@
 # Unreleased
 
+  * Retransmit only missing DTLS 1.3 handshake records on a partial ACK, with one fast retry per flight sharing the configured retry budget
   * Generate self-signed certificates via crypto provider (breaking) #225
   * Fix DTLS 1.3 panic when a handshake flight needs more than 12 records #224
   * Add X25519MLKEM768 key exchange for DTLS 1.3 #221
