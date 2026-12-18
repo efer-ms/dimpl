@@ -1405,21 +1405,43 @@ impl Engine {
         }
 
         let entries = mem::take(&mut self.received_record_numbers);
-        let epoch = if self.app_send_keys.is_some() {
+        self.send_ack_records(&entries, save_fragment)
+    }
+
+    fn ack_send_epoch(&self) -> u16 {
+        if self.app_send_keys.is_some() {
             self.app_send_epoch
         } else {
             2
-        };
+        }
+    }
 
-        self.create_ciphertext_record(ContentType::Ack, epoch, save_fragment, |fragment| {
-            // record_numbers_length: 2 bytes, value = entries.len() * 16
-            let len = (entries.len() * 16) as u16;
-            fragment.extend_from_slice(&len.to_be_bytes());
-            for &(ep, seq) in &entries {
-                fragment.extend_from_slice(&ep.to_be_bytes());
-                fragment.extend_from_slice(&seq.to_be_bytes());
-            }
-        })?;
+    fn max_ack_entries_per_record(&self) -> usize {
+        // Unified ciphertext header (5) + inner content type (1) + AEAD tag + ACK length prefix (2).
+        const ACK_ENTRY_LEN: usize = 16;
+        let overhead = 5 + 1 + self.suite_provider().tag_len() + 2;
+        (self.config.mtu().saturating_sub(overhead) / ACK_ENTRY_LEN).max(1)
+    }
+
+    fn send_ack_records(
+        &mut self,
+        record_numbers: &[(u64, u64)],
+        save_fragment: bool,
+    ) -> Result<(), Error> {
+        let epoch = self.ack_send_epoch();
+        let max_entries = self.max_ack_entries_per_record();
+
+        for chunk in record_numbers.chunks(max_entries) {
+            self.create_ciphertext_record(ContentType::Ack, epoch, save_fragment, |fragment| {
+                // record_numbers_length: 2 bytes, value = chunk.len() * 16
+                let len = (chunk.len() * 16) as u16;
+                fragment.extend_from_slice(&len.to_be_bytes());
+                for &(ep, seq) in chunk {
+                    fragment.extend_from_slice(&ep.to_be_bytes());
+                    fragment.extend_from_slice(&seq.to_be_bytes());
+                }
+            })?;
+        }
 
         Ok(())
     }
@@ -1663,7 +1685,7 @@ impl Engine {
             return Ok(());
         }
 
-        self.send_handshake_ack_epoch2(&record_numbers)?;
+        self.send_handshake_ack(&record_numbers)?;
 
         // A gap keeps `maybe_schedule_handshake_ack` wanting a zero-delay ACK.
         // After we flush one, wait RTO/4 before arming another so poll/handle_timeout
@@ -1676,22 +1698,13 @@ impl Engine {
         Ok(())
     }
 
-    /// Send a handshake ACK on epoch 2 listing received epoch-2 record numbers.
-    fn send_handshake_ack_epoch2(&mut self, record_numbers: &[(u64, u64)]) -> Result<(), Error> {
+    /// Send a handshake ACK on the highest available sending epoch.
+    fn send_handshake_ack(&mut self, record_numbers: &[(u64, u64)]) -> Result<(), Error> {
         if !self.handshake_in_progress() {
             return Ok(());
         }
 
-        self.create_ciphertext_record(ContentType::Ack, 2, false, |fragment| {
-            let len = (record_numbers.len() * 16) as u16;
-            fragment.extend_from_slice(&len.to_be_bytes());
-            for &(epoch, seq) in record_numbers {
-                fragment.extend_from_slice(&epoch.to_be_bytes());
-                fragment.extend_from_slice(&seq.to_be_bytes());
-            }
-        })?;
-
-        Ok(())
+        self.send_ack_records(record_numbers, false)
     }
 
     /// Pop a buffer from the buffer pool for temporary use
@@ -3292,13 +3305,75 @@ mod tests {
                 engine
                     .handle_timeout(at)
                     .expect("send ACK for consumed prefix");
-                assert_eq!(engine_packets(&mut engine, at).len(), 1);
+                let packets = engine_packets(&mut engine, at);
+                assert_eq!(packets.len(), 1);
+                let expected_epoch = if server { 3 } else { 2 };
+                assert_eq!(
+                    packets[0][0] & 0x03,
+                    expected_epoch,
+                    "handshake ACK must use highest available sending epoch"
+                );
                 assert!(engine.poll_timeout(at) > at);
                 engine
                     .handle_timeout(at)
                     .expect("no same-instant ACK storm");
                 assert!(engine_packets(&mut engine, at).is_empty());
             }
+        }
+    }
+
+    #[test]
+    fn retained_prefix_ack_splits_to_fit_configured_mtu() {
+        let now = Instant::now();
+        for (mtu, count, expected_packets) in [(220, 13usize, 2usize), (64, 13, 7), (220, 32, 3)] {
+            let config = Arc::new(Config::builder().mtu(mtu).build().expect("small MTU"));
+
+            let mut sender = protected_test_engine();
+            sender.config = Arc::clone(&config);
+            sender.flight_begin(2);
+            for n in 0..count {
+                sender
+                    .create_ciphertext_record(ContentType::Handshake, 2, true, |fragment| {
+                        fragment.push(n as u8)
+                    })
+                    .expect("save flight record");
+            }
+            engine_packets(&mut sender, now);
+            assert_eq!(sender.flight_saved_records.len(), count);
+
+            let mut receiver = protected_test_engine();
+            receiver.config = config;
+            receiver.timers.stop();
+            receiver.release_app_data = false;
+            assert!(receiver.queue_rx.is_empty());
+            for seq in 0..count {
+                receiver.received_record_numbers.push((2, seq as u64));
+            }
+            receiver.maybe_schedule_handshake_ack(now);
+            let at = receiver.handshake_ack_deadline.expect("delayed ACK");
+            receiver
+                .handle_timeout(at)
+                .expect("flush split handshake ACK");
+
+            let ack_packets = engine_packets(&mut receiver, at);
+            assert_eq!(
+                ack_packets.len(),
+                expected_packets,
+                "mtu={mtu} count={count}"
+            );
+            for packet in &ack_packets {
+                assert!(
+                    packet.len() <= mtu,
+                    "ACK datagram {} exceeds configured MTU {}",
+                    packet.len(),
+                    mtu
+                );
+                sender.parse_packet(packet).expect("decrypt split ACK");
+            }
+            assert!(
+                sender.flight_saved_records.is_empty(),
+                "all {count} retained record numbers must be acknowledged across split ACKs"
+            );
         }
     }
 
