@@ -34,7 +34,7 @@
 //!   - `ECDHE_ECDSA_AES128_GCM_SHA256`
 //!   - `ECDHE_ECDSA_CHACHA20_POLY1305_SHA256`
 //! - **PSK cipher suites (TLS 1.2 over DTLS)**
-//!   - `PSK_AES128_CCM_8`
+//!   - `PSK_AES128_CCM_8` (`rust-crypto` provider only)
 //!   - `ECDHE_PSK_CHACHA20_POLY1305_SHA256`
 //! - **Cipher suites (TLS 1.3 over DTLS)**
 //!   - `TLS_AES_128_GCM_SHA256`
@@ -112,7 +112,9 @@
 //!
 //! // Stub I/O to keep the example focused on the state machine
 //! enum Event { Udp(Vec<u8>, Instant), Timer(Instant) }
-//! fn wait_next_event(_next_wake: Option<Instant>) -> Event { Event::Udp(Vec::new(), Instant::now()) }
+//! fn wait_next_event(_next_wake: Option<Instant>) -> Event {
+//!     Event::Udp(Vec::new(), Instant::now())
+//! }
 //! fn send_udp(_bytes: &[u8]) {}
 //!
 //! fn example_event_loop(mut dtls: Dtls) -> Result<(), dimpl::Error> {
@@ -210,7 +212,7 @@
 //! ```
 //!
 //! ### MSRV
-//! Rust 1.85.0
+//! Rust 1.89.0
 //!
 //! ### Status
 //! - Session resumption is not implemented (WebRTC does a full handshake on ICE restart).
@@ -1171,7 +1173,7 @@ mod test {
         let config = Arc::new(
             Config::builder()
                 .with_psk_client(b"identity".to_vec(), Arc::new(FixedPsk))
-                .dtls12_cipher_suites(&[Dtls12CipherSuite::PSK_AES128_CCM_8])
+                .dtls12_cipher_suites(&[Dtls12CipherSuite::ECDHE_PSK_CHACHA20_POLY1305_SHA256])
                 .dtls13_cipher_suites(&[])
                 .build()
                 .expect("PSK-only DTLS 1.2 config should build"),
