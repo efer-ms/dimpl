@@ -2167,18 +2167,30 @@ fn dtls13_half_closed_local_no_ack() {
     );
 }
 
-/// Regression for #213: with a fragmented server flight and a middle datagram
-/// dropped, a zero-floor timer driver must not busy-loop on handshake ACKs.
 #[test]
 fn handshake_ack_gap_does_not_busy_loop() {
-    // Fragment an ordinary certificate flight without requiring a separate crypto backend.
+    for drop_index in [0, 1] {
+        fragmented_flight_loss_recovers(1, drop_index);
+    }
+}
+
+#[test]
+fn client_flight_fragment_loss_recovers_via_partial_ack() {
+    for drop_index in [0, 1] {
+        fragmented_flight_loss_recovers(0, drop_index);
+    }
+}
+
+fn fragmented_flight_loss_recovers(drop_side: usize, drop_index: usize) {
     let cfg = |seed| {
         Arc::new(
             Config::builder()
                 .mtu(220)
+                .kx_groups(&[dimpl::NamedGroup::X25519])
+                .use_server_cookie(false)
                 .dangerously_set_rng_seed(seed)
                 .build()
-                .unwrap(),
+                .expect("fragmented-flight configuration"),
         )
     };
     let t0 = Instant::now();
@@ -2194,87 +2206,85 @@ fn handshake_ack_gap_does_not_busy_loop() {
     );
     client.set_active(true);
     server.set_active(false);
-    client.handle_timeout(t0).unwrap();
-    server.handle_timeout(t0).unwrap();
-
+    let mut endpoints = [client, server];
     let mut now = t0;
-    let mut buf = vec![0u8; 65536];
-    let mut server_sent = 0usize;
+    let mut buf = [0; 2048];
+    let mut protected_sent = 0;
+    let mut dropped = false;
     let mut same_instant_wakes = 0usize;
-    let mut connected = false;
-    let mut client_timeout = t0;
-    let mut server_timeout = t0;
-    // Datagram 0 is HelloRetryRequest; drop a middle flight datagram once.
-    let drop_index = 2usize;
+    let mut connected = [false; 2];
+    let mut timeouts = [t0; 2];
+    let mut packets = std::collections::VecDeque::<(usize, Vec<u8>)>::new();
 
-    while now < t0 + Duration::from_secs(10) {
-        if client_timeout <= now && client.handle_timeout(now).is_err() {
+    for step in 0..2000 {
+        assert!(step < 1999, "fragmented-flight driver did not finish");
+        if now >= t0 + Duration::from_millis(500) {
             break;
         }
-        if server_timeout <= now && server.handle_timeout(now).is_err() {
-            break;
-        }
-
-        loop {
-            let mut client_packets = Vec::new();
-            let mut server_packets = Vec::new();
-            loop {
-                match client.poll_output(&mut buf) {
-                    Output::Packet(p) => client_packets.push(p.to_vec()),
-                    Output::Timeout(t) => {
-                        client_timeout = t;
+        let delivery = packets.pop_front();
+        for (side, endpoint) in endpoints.iter_mut().enumerate() {
+            if let Some((target, packet)) = &delivery
+                && *target == side
+            {
+                endpoint
+                    .handle_packet(packet)
+                    .expect("deliver flight record");
+            } else if timeouts[side] <= now {
+                endpoint.handle_timeout(now).expect("flight timeout");
+            } else {
+                continue;
+            }
+            for poll in 0..100 {
+                match endpoint.poll_output(&mut buf) {
+                    Output::Packet(packet) => {
+                        assert!(packet.len() <= 220, "datagram exceeds configured MTU");
+                        let protected = side == drop_side && (packet[0] & 0xE0) == 0x20;
+                        let drop_this = protected && protected_sent == drop_index;
+                        if protected {
+                            protected_sent += 1;
+                        }
+                        if drop_this {
+                            dropped = true;
+                        } else {
+                            packets.push_back((1 - side, packet.to_vec()));
+                        }
+                    }
+                    Output::Timeout(at) => {
+                        timeouts[side] = at;
                         break;
                     }
-                    Output::Connected => connected = true,
+                    Output::Connected => connected[side] = true,
+                    Output::BufferTooSmall { .. } => panic!("unexpected short output buffer"),
                     _ => {}
                 }
-            }
-            loop {
-                match server.poll_output(&mut buf) {
-                    Output::Packet(p) => server_packets.push(p.to_vec()),
-                    Output::Timeout(t) => {
-                        server_timeout = t;
-                        break;
-                    }
-                    _ => {}
-                }
-            }
-
-            for p in &client_packets {
-                let _ = server.handle_packet(p);
-            }
-            for p in &server_packets {
-                if server_sent != drop_index {
-                    let _ = client.handle_packet(p);
-                }
-                server_sent += 1;
-            }
-
-            if client_packets.is_empty() && server_packets.is_empty() {
-                break;
+                assert!(poll < 99, "polling did not reach Timeout");
             }
         }
-
-        if connected {
+        if connected.iter().all(|connected| *connected) {
             break;
         }
-
-        // Zero floor: take the earlier of the two timeouts (issue #213 driver).
-        let next = client_timeout.max(now).min(server_timeout.max(now));
-        if next <= now {
-            same_instant_wakes += 1;
-            assert!(
-                same_instant_wakes < 200,
-                "busy-looped on zero-delay handshake ACKs while a flight gap remained"
-            );
-        } else {
-            same_instant_wakes = 0;
-            now = next;
+        if packets.is_empty() {
+            let next = timeouts[0].min(timeouts[1]);
+            if next <= now {
+                // A new gap may request one immediate ACK before pacing resumes.
+                same_instant_wakes += 1;
+                assert!(
+                    same_instant_wakes <= 2,
+                    "same-instant handshake ACK timer loop"
+                );
+            } else {
+                same_instant_wakes = 0;
+                now = next;
+            }
         }
     }
 
     assert!(
-        connected,
-        "handshake should complete after retransmission without spinning"
+        dropped && protected_sent >= 2,
+        "must lose a fragmented protected flight datagram"
+    );
+    assert!(
+        connected.iter().all(|connected| *connected),
+        "both peers must connect before the initial RTO (side={drop_side}, datagram={drop_index})"
     );
 }
