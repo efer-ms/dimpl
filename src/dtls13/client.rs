@@ -27,7 +27,6 @@ use subtle::ConstantTimeEq;
 
 use crate::auto::HybridClientHello;
 use crate::buffer::Buf;
-use crate::buffer::ToBuf;
 use crate::crypto::{ActiveKeyExchange, SrtpProfile};
 use crate::dtls13::Server;
 use crate::dtls13::engine::Engine;
@@ -37,14 +36,12 @@ use crate::dtls13::message::Certificate;
 use crate::dtls13::message::CertificateEntry;
 use crate::dtls13::message::ClientHello;
 use crate::dtls13::message::CompressionMethod;
-use crate::dtls13::message::ContentType;
 use crate::dtls13::message::Cookie;
 use crate::dtls13::message::Dtls13CipherSuite;
 use crate::dtls13::message::Extension;
 use crate::dtls13::message::ExtensionType;
 use crate::dtls13::message::KeyShareClientHello;
 use crate::dtls13::message::KeyShareEntry;
-use crate::dtls13::message::KeyUpdateRequest;
 use crate::dtls13::message::MessageType;
 use crate::dtls13::message::NamedGroup;
 use crate::dtls13::message::ProtocolVersion;
@@ -102,12 +99,6 @@ pub struct Client {
     /// Local events
     local_events: VecDeque<LocalEvent>,
 
-    /// Data that is sent before we are connected.
-    queued_data: Vec<Buf>,
-
-    /// Whether we need to respond with our own KeyUpdate
-    pending_key_update_response: bool,
-
     /// Active key exchange state (ECDHE)
     active_key_exchange: Option<Box<dyn ActiveKeyExchange>>,
 
@@ -155,8 +146,6 @@ impl Client {
             saved_cookie: None,
             last_now: now,
             local_events: VecDeque::new(),
-            queued_data: Vec::new(),
-            pending_key_update_response: false,
             active_key_exchange: None,
             hello_retry: false,
             hrr_selected_group: None,
@@ -210,8 +199,6 @@ impl Client {
             saved_cookie: None,
             last_now: now,
             local_events: VecDeque::new(),
-            queued_data: Vec::new(),
-            pending_key_update_response: false,
             active_key_exchange,
             hello_retry: false,
             hrr_selected_group: None,
@@ -230,7 +217,7 @@ impl Client {
     }
 
     pub fn is_closing(&self) -> bool {
-        (matches!(self.state, State::HalfClosedLocal | State::Closed) && !self.is_closed())
+        (self.state.local_shutdown_started() && !self.is_closed())
             || self.engine.close_notify_pending()
     }
 
@@ -264,7 +251,14 @@ impl Client {
                 }
             }
         }
-        self.engine.poll_output(buf, self.last_now)
+        match self.engine.poll_output(buf, self.last_now) {
+            Output::Timeout(_)
+                if self.state == State::Draining && self.engine.alert_waiting_for_capacity() =>
+            {
+                Output::Timeout(self.last_now)
+            }
+            output => output,
+        }
     }
 
     /// Explicitly start the handshake process by sending a ClientHello
@@ -280,38 +274,17 @@ impl Client {
         }
     }
 
-    fn initiate_key_update(&mut self) -> Result<(), Error> {
-        self.engine
-            .create_key_update(KeyUpdateRequest::UpdateRequested)
-    }
-
     /// Send application data when the client is connected.
     pub fn send_application_data(&mut self, data: &[u8]) -> Result<(), Error> {
-        if self.state == State::Closed || self.state == State::HalfClosedLocal {
+        if self.state.local_shutdown_started() {
             return Err(Error::ConnectionClosed);
         }
-
-        if self.state != State::AwaitApplicationData {
-            self.queued_data.push(data.to_buf());
-            return Ok(());
-        }
-
-        let epoch = self.engine.app_send_epoch();
-        self.engine.create_ciphertext_record(
-            ContentType::ApplicationData,
-            epoch,
-            false,
-            |body| {
-                body.extend_from_slice(data);
-            },
-        )?;
-
-        Ok(())
+        self.engine.send_application_data(data)
     }
 
     /// Initiate graceful shutdown by sending a `close_notify` alert.
     pub fn close(&mut self) -> Result<(), Error> {
-        if self.state == State::Closed || self.state == State::HalfClosedLocal {
+        if self.state.local_shutdown_started() {
             return Ok(());
         }
         if self.state != State::AwaitApplicationData {
@@ -319,19 +292,18 @@ impl Client {
             self.state = State::Closed;
             return Ok(());
         }
-        let epoch = self.engine.app_send_epoch();
-        self.engine
-            .create_ciphertext_record(ContentType::Alert, epoch, false, |body| {
-                body.push(1); // level: legacy (ignored in DTLS 1.3)
-                body.push(0); // description: close_notify
-            })?;
-        self.engine.cancel_flights();
-        self.state = if self.engine.close_notify_received() {
+        self.state = self.flush_before_close()?;
+        Ok(())
+    }
+
+    fn flush_before_close(&mut self) -> Result<State, Error> {
+        Ok(if !self.engine.flush_before_close()? {
+            State::Draining
+        } else if self.engine.close_notify_received() {
             State::Closed
         } else {
             State::HalfClosedLocal
-        };
-        Ok(())
+        })
     }
 
     fn make_progress(&mut self) -> Result<(), InternalError> {
@@ -363,6 +335,7 @@ enum State {
     SendCertificateVerify,
     SendFinished,
     AwaitApplicationData,
+    Draining,
     HalfClosedLocal,
     Closed,
 }
@@ -381,13 +354,21 @@ impl State {
             State::SendCertificateVerify => "SendCertificateVerify",
             State::SendFinished => "SendFinished",
             State::AwaitApplicationData => "AwaitApplicationData",
+            State::Draining => "Draining",
             State::HalfClosedLocal => "HalfClosedLocal",
             State::Closed => "Closed",
         }
     }
 
+    fn local_shutdown_started(self) -> bool {
+        matches!(self, Self::Draining | Self::HalfClosedLocal | Self::Closed)
+    }
+
     fn make_progress(self, client: &mut Client) -> Result<Self, InternalError> {
-        if matches!(self, Self::AwaitApplicationData | Self::HalfClosedLocal) {
+        if matches!(
+            self,
+            Self::AwaitApplicationData | Self::Draining | Self::HalfClosedLocal
+        ) {
             // Session resumption is unsupported; consume tickets without changing the transcript.
             while client
                 .engine
@@ -413,7 +394,7 @@ impl State {
             State::SendCertificate => self.send_certificate(client),
             State::SendCertificateVerify => self.send_certificate_verify(client),
             State::SendFinished => self.send_finished(client),
-            State::AwaitApplicationData => self.await_application_data(client),
+            State::AwaitApplicationData | State::Draining => self.await_application_data(client),
             State::HalfClosedLocal => self.half_closed_local(client),
             State::Closed => Ok(self),
         }
@@ -1111,68 +1092,13 @@ impl State {
     }
 
     fn await_application_data(self, client: &mut Client) -> Result<Self, InternalError> {
-        // Auto-trigger KeyUpdate when AEAD encryption limit is reached
-        if client.engine.needs_key_update() && !client.engine.is_key_update_in_flight() {
-            client.initiate_key_update()?;
+        client
+            .engine
+            .progress_key_update(&mut client.defragment_buffer, self == Self::Draining)?;
+        if self == Self::Draining {
+            return Ok(client.flush_before_close()?);
         }
-
-        // Send queued application data
-        if !client.queued_data.is_empty() {
-            let epoch = client.engine.app_send_epoch();
-            debug!(
-                "Sending queued application data: {}",
-                client.queued_data.len()
-            );
-            for data in client.queued_data.drain(..) {
-                client.engine.create_ciphertext_record(
-                    ContentType::ApplicationData,
-                    epoch,
-                    false,
-                    |body| {
-                        body.extend_from_slice(&data);
-                    },
-                )?;
-            }
-        }
-
-        // Send pending KeyUpdate response before processing new KeyUpdates
-        if client.pending_key_update_response {
-            client
-                .engine
-                .create_key_update(KeyUpdateRequest::UpdateNotRequested)?;
-            client.pending_key_update_response = false;
-        }
-
-        // Check for incoming KeyUpdate
-        if client.engine.has_complete_handshake(MessageType::KeyUpdate) {
-            let maybe = client.engine.next_handshake_no_transcript(
-                MessageType::KeyUpdate,
-                &mut client.defragment_buffer,
-            )?;
-
-            if let Some(handshake) = maybe {
-                let Body::KeyUpdate(request) = handshake.body else {
-                    unreachable!()
-                };
-
-                // Install new recv keys
-                client.engine.update_recv_keys()?;
-
-                // ACK the KeyUpdate record
-                client.engine.send_ack()?;
-
-                // If peer requested us to update, schedule our own KeyUpdate
-                if request == KeyUpdateRequest::UpdateRequested
-                    && !client.engine.is_key_update_in_flight()
-                {
-                    client.pending_key_update_response = true;
-                }
-
-                client.engine.advance_peer_handshake_seq();
-                debug!("Received KeyUpdate (request={:?})", request);
-            }
-        }
-
+        client.engine.flush_queued_data()?;
         Ok(self)
     }
 
@@ -1551,6 +1477,7 @@ mod tests {
     use super::*;
     use crate::Config;
     use crate::certificate::generate_self_signed_certificate;
+    use crate::dtls13::message::ContentType;
     use crate::{CryptoError, SecurityError};
 
     #[derive(Debug)]

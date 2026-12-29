@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::mem;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -6,7 +7,7 @@ use std::time::{Duration, Instant};
 use arrayvec::ArrayVec;
 
 use super::queue::{QueueRx, QueueTx};
-use crate::buffer::{Buf, BufferPool, TmpBuf};
+use crate::buffer::{Buf, BufferPool, TmpBuf, ToBuf};
 use crate::crypto::Aad;
 use crate::crypto::Cipher;
 use crate::crypto::HmacProvider;
@@ -15,7 +16,7 @@ use crate::crypto::SigningKey;
 use crate::crypto::SupportedDtls13CipherSuite;
 use crate::crypto::SupportedKxGroup;
 use crate::crypto::prf_hkdf;
-use crate::dtls13::incoming::{Incoming, Record, RecordHandler};
+use crate::dtls13::incoming::{Incoming, MAX_RECORDS_PER_DATAGRAM, Record, RecordHandler};
 use crate::dtls13::message::Body;
 use crate::dtls13::message::ContentType;
 use crate::dtls13::message::Dtls13CipherSuite;
@@ -65,6 +66,9 @@ pub struct Engine {
 
     /// Queue of outgoing packets.
     queue_tx: QueueTx,
+
+    /// Accepted application writes waiting for handshake completion or transmit capacity.
+    queued_data: VecDeque<Buf>,
 
     /// The cipher suite in use. Set by ServerHello.
     cipher_suite: Option<Dtls13CipherSuite>,
@@ -128,19 +132,21 @@ pub struct Engine {
     /// Each entry is (epoch, sequence_number).
     received_record_numbers: ArrayVec<(u64, u64), 32>,
 
+    /// ACK batch to resume on the next timeout after polling drains the transmit queue.
+    pending_ack: Option<PendingAck>,
+
     /// Deadline for sending a handshake ACK on the highest available epoch.
     /// Set when we detect gaps or partial flights during handshake.
-    handshake_ack_deadline: Option<Instant>,
+    handshake_ack_deadline: Option<AckDeadline>,
 
-    /// When true, the next record must start a fresh datagram instead of
-    /// appending to the current last buffer in queue_tx.
-    datagram_sealed: bool,
+    /// Remaining record slots in the last datagram. Zero seals it for retransmission.
+    datagram_slots: usize,
 
     /// The records that have been sent in the current flight.
     flight_saved_records: Vec<Entry>,
 
     /// Permit one ACK-driven retry per flight; further loss uses the flight timer.
-    flight_fast_retransmitted: bool,
+    fast_retry: FastRetry,
 
     timers: HandshakeTimers,
 
@@ -159,8 +165,8 @@ pub struct Engine {
     /// initiating KeyUpdate simultaneously when using the same config.
     aead_encryption_threshold: u64,
 
-    /// Set when app_send_record_count reaches aead_encryption_threshold.
-    needs_key_update: bool,
+    /// A requested response takes precedence over a locally triggered update.
+    pending_key_update: Option<KeyUpdateRequest>,
 
     /// A locally sent KeyUpdate is awaiting its ACK. Send keys are rotated only
     /// after that ACK arrives, so application data continues on the old epoch.
@@ -173,6 +179,9 @@ pub struct Engine {
 
     /// Whether [`Output::CloseNotify`] has already been emitted.
     close_notify_reported: bool,
+
+    /// No new ACKs may follow our close_notify, even for a retried final flight.
+    write_closed: bool,
 }
 
 struct EpochKeys {
@@ -187,6 +196,37 @@ struct RecvEpochEntry {
     keys: EpochKeys,
     expected_recv_seq: u64,
     replay: ReplayWindow,
+}
+
+enum PendingAck {
+    /// Keep the full prefix for repeated partial ACKs.
+    Partial { offset: usize },
+    /// Consume acknowledged entries as they are queued.
+    Immediate,
+}
+
+#[derive(Clone, Copy)]
+enum AckDeadline {
+    /// A new gap can bring the first ACK forward.
+    Initial(Instant),
+    /// A persistent gap must not bypass the delay between ACKs.
+    Paced(Instant),
+}
+
+impl AckDeadline {
+    fn at(self) -> Instant {
+        match self {
+            Self::Initial(at) | Self::Paced(at) => at,
+        }
+    }
+}
+
+#[derive(PartialEq)]
+enum FastRetry {
+    Ready,
+    Pending,
+    Waiting(Instant),
+    Used,
 }
 
 #[derive(Debug)]
@@ -231,6 +271,7 @@ impl Engine {
             sequence_epoch_0: Sequence::new(0),
             queue_rx: QueueRx::new(),
             queue_tx: QueueTx::new(),
+            queued_data: VecDeque::new(),
             cipher_suite: None,
             hs_send_keys: None,
             hs_recv_keys: None,
@@ -251,19 +292,21 @@ impl Engine {
             transcript,
             hs_replay: ReplayWindow::new(),
             received_record_numbers: ArrayVec::new(),
+            pending_ack: None,
             handshake_ack_deadline: None,
-            datagram_sealed: false,
+            datagram_slots: 0,
             flight_saved_records: Vec::new(),
-            flight_fast_retransmitted: false,
+            fast_retry: FastRetry::Ready,
             timers,
             release_app_data: false,
             exporter_master_secret: None,
             app_send_record_count: 0,
             aead_encryption_threshold,
-            needs_key_update: false,
+            pending_key_update: None,
             key_update_in_flight: false,
             close_notify_sequence: None,
             close_notify_reported: false,
+            write_closed: false,
         }
     }
 
@@ -338,15 +381,48 @@ impl Engine {
         self.key_update_in_flight
     }
 
-    /// Returns true if the AEAD encryption limit has been reached and a
-    /// KeyUpdate should be initiated. Clears the flag after returning true.
-    pub fn needs_key_update(&mut self) -> bool {
-        if self.needs_key_update {
-            self.needs_key_update = false;
-            true
+    /// Never replace an outstanding flight, including the client's unacknowledged Finished.
+    fn pending_key_update(&self) -> Option<KeyUpdateRequest> {
+        if self.write_closed || !self.release_app_data || !self.flight_saved_records.is_empty() {
+            None
         } else {
-            false
+            self.pending_key_update
         }
+    }
+
+    fn maybe_send_key_update(&mut self) -> Result<(), Error> {
+        if self.has_tx_capacity()
+            && let Some(request) = self.pending_key_update()
+        {
+            self.create_key_update(request)?;
+            self.pending_key_update = None;
+        }
+        Ok(())
+    }
+
+    pub fn progress_key_update(
+        &mut self,
+        buffer: &mut Buf,
+        draining: bool,
+    ) -> Result<(), InternalError> {
+        // A requested response also satisfies an unsent automatic update.
+        if let Some(handshake) =
+            self.next_handshake_no_transcript(MessageType::KeyUpdate, buffer)?
+        {
+            let Body::KeyUpdate(request) = handshake.body else {
+                unreachable!()
+            };
+            self.update_recv_keys()?;
+            self.send_ack()?;
+            if request == KeyUpdateRequest::UpdateRequested && !self.is_key_update_in_flight() {
+                self.pending_key_update = Some(KeyUpdateRequest::UpdateNotRequested);
+            }
+            self.advance_peer_handshake_seq();
+            debug!("Received KeyUpdate (request={request:?})");
+        } else if !draining {
+            self.maybe_send_key_update()?;
+        }
+        Ok(())
     }
 
     pub fn is_cipher_suite_allowed(&self, suite: Dtls13CipherSuite) -> bool {
@@ -435,6 +511,7 @@ impl Engine {
         if let Some(dupe_seq) = maybe_dupe_seq {
             // Only answer an already processed flight when we have a saved response.
             if dupe_seq < self.peer_handshake_seq_no
+                && (self.is_client || !self.release_app_data)
                 && !self.flight_saved_records.is_empty()
                 && !self.flight_saved_records.iter().any(|entry| entry.acked)
             {
@@ -454,7 +531,7 @@ impl Engine {
 
         // Drop old duplicates we've already processed
         if handshake.header.message_seq < self.peer_handshake_seq_no {
-            if let Err(error) = self.ack_processed_post_handshake_records(&incoming) {
+            if let Err(error) = self.ack_processed_records(&incoming) {
                 self.recycle_incoming(incoming);
                 return Err(error);
             }
@@ -509,7 +586,7 @@ impl Engine {
                 // Track received record numbers for ACK generation
                 for record in incoming.records().iter() {
                     let seq = record.record().sequence;
-                    if seq.epoch >= 2 && record.record().content_type == ContentType::Handshake {
+                    if seq.epoch == 2 && record.record().content_type == ContentType::Handshake {
                         let _ = self
                             .received_record_numbers
                             .try_push((seq.epoch as u64, seq.sequence_number));
@@ -541,7 +618,7 @@ impl Engine {
                 if should_replace {
                     for record in incoming.records().iter() {
                         let seq = record.record().sequence;
-                        if seq.epoch >= 2 && record.record().content_type == ContentType::Handshake
+                        if seq.epoch == 2 && record.record().content_type == ContentType::Handshake
                         {
                             let _ = self
                                 .received_record_numbers
@@ -635,14 +712,16 @@ impl Engine {
             .handle_timeout(now, &mut self.rng)
             .map_err(Error::Timeout)?
         {
+            if matches!(self.fast_retry, FastRetry::Waiting(_)) {
+                self.fast_retry = FastRetry::Used;
+            }
             self.flight_resend("flight timeout")?;
+        } else if matches!(self.fast_retry, FastRetry::Waiting(at) if now >= at) {
+            self.fast_resend(self.flight_saved_records.len())?;
         }
 
-        // During handshake, schedule/flush ACKs to help peer with selective retransmission
         self.maybe_schedule_handshake_ack(now);
-        self.maybe_flush_handshake_ack(now)?;
-
-        Ok(())
+        self.maybe_flush_handshake_ack(now)
     }
 
     pub fn poll_output<'a>(&mut self, buf: &'a mut [u8], now: Instant) -> Output<'a> {
@@ -673,6 +752,13 @@ impl Engine {
             return Output::CloseNotify;
         }
 
+        if self.fast_retry == FastRetry::Pending {
+            // A contiguous prefix may just be the first of several ACK datagrams.
+            self.fast_retry = FastRetry::Waiting(deadline(
+                now,
+                (self.timers.rto() / 4).max(Duration::from_nanos(1)),
+            ));
+        }
         let next_timeout = self.poll_timeout(now);
 
         Output::Timeout(next_timeout)
@@ -742,19 +828,34 @@ impl Engine {
         PollOutput::Data(&buf[..len])
     }
 
-    /// Prevent subsequent records from being appended to the current last
-    /// datagram in queue_tx. The next record will start a fresh datagram.
-    fn seal_current_datagram(&mut self) {
-        self.datagram_sealed = true;
+    fn append_capacity(&self) -> usize {
+        if self.datagram_slots == 0 {
+            return 0;
+        }
+        self.queue_tx
+            .back()
+            .map_or(0, |b| self.config.mtu().saturating_sub(b.len()))
+    }
+
+    fn has_tx_capacity(&self) -> bool {
+        self.queue_tx.len() < self.config.max_queue_tx()
     }
 
     fn poll_timeout(&self, now: Instant) -> Instant {
-        let mut timeout = self.timers.poll_timeout(now);
-
-        if let Some(deadline) = self.handshake_ack_deadline
-            && deadline < timeout
+        // Polling has drained queue_tx. Resume encryption in the fallible timeout handler.
+        if self.pending_ack.is_some()
+            || self.pending_key_update().is_some()
+            || (self.release_app_data && !self.queued_data.is_empty() && !self.response_pending())
         {
-            timeout = deadline;
+            return now;
+        }
+        let mut timeout = self.timers.poll_timeout(now);
+        if let FastRetry::Waiting(at) = self.fast_retry {
+            timeout = timeout.min(at);
+        }
+
+        if let Some(deadline) = self.handshake_ack_deadline {
+            timeout = timeout.min(deadline.at());
         }
 
         timeout
@@ -764,28 +865,47 @@ impl Engine {
         debug!("Begin flight {}", flight_no);
         self.timers.begin_flight(&mut self.rng);
         self.flight_clear_resends();
-        self.flight_fast_retransmitted = false;
+        self.fast_retry = FastRetry::Ready;
     }
 
     pub fn flight_stop_resend_timers(&mut self) {
         debug!("Stop flight timeout");
+        self.fast_retry = FastRetry::Used;
         self.timers.stop_flight();
     }
 
     fn flight_clear_resends(&mut self) {
+        self.fast_retry = FastRetry::Used;
+        self.key_update_in_flight = false;
         for entry in self.flight_saved_records.drain(..) {
             self.buffers_free.push(entry.fragment);
         }
     }
 
     pub fn flight_resend(&mut self, reason: &str) -> Result<(), Error> {
+        self.resend_prefix(reason, self.flight_saved_records.len())
+    }
+
+    fn fast_resend(&mut self, end: usize) -> Result<(), Error> {
+        self.fast_retry = FastRetry::Used;
+        if self.timers.request_resend(&mut self.rng) {
+            // No later timer retry can recover a missing suffix on the last attempt.
+            if self.timers.has_retries_left() {
+                self.resend_prefix("partial handshake ACK", end)?;
+            } else {
+                self.flight_resend("last retry after partial handshake ACK")?;
+            }
+        }
+        Ok(())
+    }
+
+    fn resend_prefix(&mut self, reason: &str, end: usize) -> Result<(), Error> {
         debug!("Resending flight due to {}", reason);
         // Check before moving or sending the flight so exhaustion retains every
         // saved record and its history, including records already ACKed.
-        if self.flight_saved_records.iter().any(|entry| {
+        if self.flight_saved_records[..end].iter().any(|entry| {
             !entry.acked
                 && entry.epoch >= 2
-                && entry.content_type == ContentType::Handshake
                 && entry.fragment.len() - entry.fragment_len >= MAX_PREVIOUS_TRANSMISSIONS * 8
         }) {
             return Err(Error::TransmitHistoryFull);
@@ -796,9 +916,9 @@ impl Engine {
         // go into fresh datagrams. Without this, can_append would pack
         // resent records into the same datagram as the original flight,
         // which causes duplicate handshake fragments at the receiver.
-        self.seal_current_datagram();
+        self.datagram_slots = 0;
 
-        for entry in &mut records {
+        for entry in &mut records[..end] {
             // Selective retransmission: skip records that have been ACKed
             if entry.acked {
                 continue;
@@ -831,13 +951,10 @@ impl Engine {
                     },
                 )?;
                 // ACKs may name any transmission of a protected handshake
-                // record (RFC 9147 section 7.2). ACK records themselves are
-                // never ACKed and can be resent without retaining history.
-                if entry.content_type == ContentType::Handshake {
-                    entry
-                        .fragment
-                        .extend_from_slice(&entry.send_seq.to_be_bytes());
-                }
+                // record (RFC 9147 section 7.2).
+                entry
+                    .fragment
+                    .extend_from_slice(&entry.send_seq.to_be_bytes());
                 entry.send_seq = new_seq;
             }
         }
@@ -980,6 +1097,23 @@ impl Engine {
             None, // no transcript update
         )?;
 
+        // A reordered KeyUpdate must not be ACKed with the initial handshake.
+        // Track a post-handshake record only once its last message is consumed.
+        for record in self.queue_rx.iter().flat_map(|i| i.records().iter()) {
+            let seq = record.record().sequence;
+            if seq.epoch >= 3
+                && record.is_handled()
+                && record
+                    .handshakes()
+                    .iter()
+                    .any(|h| h.header.message_seq == self.peer_handshake_seq_no)
+            {
+                let _ = self
+                    .received_record_numbers
+                    .try_push((seq.epoch as u64, seq.sequence_number));
+            }
+        }
+
         Ok(Some(handshake))
     }
 
@@ -1022,12 +1156,7 @@ impl Engine {
 
         let record_wire_len = Dtls13Record::PLAINTEXT_HEADER_LEN + fragment.len();
 
-        let can_append = !self.datagram_sealed
-            && self
-                .queue_tx
-                .back()
-                .map(|b| b.len() + record_wire_len <= self.config.mtu())
-                .unwrap_or(false);
+        let can_append = record_wire_len <= self.append_capacity();
 
         if !can_append && self.queue_tx.len() >= self.config.max_queue_tx() {
             warn!(
@@ -1058,12 +1187,13 @@ impl Engine {
             let last = self.queue_tx.back_mut().unwrap();
             record.serialize(&fragment, last);
         } else {
-            self.datagram_sealed = false;
+            self.datagram_slots = MAX_RECORDS_PER_DATAGRAM;
             let mut buffer = self.buffers_free.pop();
             buffer.clear();
             record.serialize(&fragment, &mut buffer);
             self.queue_tx.push_back(buffer);
         }
+        self.datagram_slots -= 1;
 
         self.buffers_free.push(fragment);
 
@@ -1175,12 +1305,7 @@ impl Engine {
         // Unified header: flags(1) + seq(2) + length(2) = 5 bytes
         let record_wire_len = 5 + fragment.len();
 
-        let can_append = !self.datagram_sealed
-            && self
-                .queue_tx
-                .back()
-                .map(|b| b.len() + record_wire_len <= self.config.mtu())
-                .unwrap_or(false);
+        let can_append = record_wire_len <= self.append_capacity();
 
         if !can_append && self.queue_tx.len() >= self.config.max_queue_tx() {
             warn!(
@@ -1228,8 +1353,14 @@ impl Engine {
             // Track AEAD encryptions on current application keys
             if epoch >= 3 {
                 self.app_send_record_count += 1;
-                if self.app_send_record_count >= self.aead_encryption_threshold {
-                    self.needs_key_update = true;
+                // Count every encryption, but a lone ACK on a fresh epoch must
+                // not recursively request another KeyUpdate at a limit of one.
+                if self.app_send_record_count >= self.aead_encryption_threshold
+                    && (content_type != ContentType::Ack || self.app_send_record_count > 1)
+                    && !self.peer_write_closed()
+                {
+                    self.pending_key_update
+                        .get_or_insert(KeyUpdateRequest::UpdateRequested);
                 }
             }
         }
@@ -1243,7 +1374,7 @@ impl Engine {
             last[header_start + 1] ^= sn_mask[0];
             last[header_start + 2] ^= sn_mask[1];
         } else {
-            self.datagram_sealed = false;
+            self.datagram_slots = MAX_RECORDS_PER_DATAGRAM;
             let mut buffer = self.buffers_free.pop();
             buffer.clear();
             record.serialize(&fragment, &mut buffer);
@@ -1252,6 +1383,7 @@ impl Engine {
             buffer[2] ^= sn_mask[1];
             self.queue_tx.push_back(buffer);
         }
+        self.datagram_slots -= 1;
 
         self.buffers_free.push(fragment);
 
@@ -1299,8 +1431,7 @@ impl Engine {
         let protection_overhead = if epoch >= 2 { tag_len + 1 } else { 0 };
 
         while offset < total_len || (total_len == 0 && offset == 0) {
-            let already_used_in_current = self.queue_tx.back().map(|b| b.len()).unwrap_or(0);
-            let available_in_current = self.config.mtu().saturating_sub(already_used_in_current);
+            let available_in_current = self.append_capacity();
 
             let record_header_len = if epoch == 0 {
                 Dtls13Record::PLAINTEXT_HEADER_LEN
@@ -1371,12 +1502,18 @@ impl Engine {
     /// the handshake epoch (2), causing records to be routed to stale
     /// handshake keys instead of the correct application keys.
     pub fn release_application_data(&mut self) {
+        // The client's final flight implicitly acknowledges the server flight.
+        // Do not carry its partial ACK batches into post-handshake messages.
+        self.received_record_numbers.clear();
+        self.pending_ack = None;
+        self.handshake_ack_deadline = None;
         self.release_app_data = true;
         self.hs_recv_keys = None;
         self.timers.finish_handshake();
     }
 
     pub fn release_application_data_retaining_handshake_keys(&mut self) {
+        self.flight_clear_resends();
         self.release_app_data = true;
         self.timers.finish_handshake();
     }
@@ -1384,6 +1521,79 @@ impl Engine {
     /// Whether a close_notify alert has been received from the peer.
     pub fn close_notify_received(&self) -> bool {
         self.close_notify_sequence.is_some()
+    }
+
+    fn peer_write_closed(&self) -> bool {
+        self.close_notify_sequence.is_some_and(|seq| seq.epoch >= 3)
+    }
+
+    fn receive_close_notify(&mut self, sequence: Sequence) {
+        self.close_notify_sequence.get_or_insert(sequence);
+        if !self.peer_write_closed() {
+            return;
+        }
+        // An authenticated application-epoch close leaves our write half open,
+        // but the peer can no longer ACK a KeyUpdate or the client's Finished.
+        if self.release_app_data {
+            self.timers.stop_flight();
+            self.flight_clear_resends();
+        }
+        if self.pending_key_update == Some(KeyUpdateRequest::UpdateRequested) {
+            self.pending_key_update = None;
+        }
+    }
+
+    fn response_pending(&self) -> bool {
+        self.pending_key_update == Some(KeyUpdateRequest::UpdateNotRequested)
+    }
+
+    pub fn send_application_data(&mut self, data: &[u8]) -> Result<(), Error> {
+        if !self.release_app_data || self.response_pending() || !self.queued_data.is_empty() {
+            self.queued_data.push_back(data.to_buf());
+            return self.flush_queued_data();
+        }
+        self.write_application_data(data)
+    }
+
+    fn write_application_data(&mut self, data: &[u8]) -> Result<(), Error> {
+        self.create_ciphertext_record(
+            ContentType::ApplicationData,
+            self.app_send_epoch(),
+            false,
+            |body| body.extend_from_slice(data),
+        )
+    }
+
+    pub fn flush_queued_data(&mut self) -> Result<(), Error> {
+        if !self.release_app_data || self.response_pending() {
+            return Ok(());
+        }
+        while self.has_tx_capacity()
+            && let Some(data) = self.queued_data.pop_front()
+        {
+            self.write_application_data(&data)?;
+        }
+        Ok(())
+    }
+
+    /// Return false while a required response, earlier writes or the alert are deferred.
+    pub fn flush_before_close(&mut self) -> Result<bool, Error> {
+        if !self.queued_data.is_empty() && self.response_pending() {
+            self.maybe_send_key_update()?;
+        }
+        self.flush_queued_data()?;
+        if !self.queued_data.is_empty() || !self.has_tx_capacity() {
+            return Ok(false);
+        }
+        self.create_ciphertext_record(ContentType::Alert, self.app_send_epoch(), false, |body| {
+            body.extend_from_slice(&[1, 0]); // warning, close_notify
+        })?;
+        self.cancel_flights();
+        Ok(true)
+    }
+
+    pub fn alert_waiting_for_capacity(&self) -> bool {
+        self.queued_data.is_empty() && !self.write_closed
     }
 
     /// Whether a received close_notify still needs to be surfaced.
@@ -1399,36 +1609,42 @@ impl Engine {
     /// Cancel in-flight retransmissions without clearing the transmit queue.
     /// Used by close() to stop retransmitting control records while still
     /// allowing the queued close_notify alert to be sent.
-    pub fn cancel_flights(&mut self) {
-        self.flight_saved_records.clear();
+    fn cancel_flights(&mut self) {
+        self.write_closed = true;
+        self.pending_key_update = None;
+        self.flight_clear_resends();
         self.timers.stop();
         self.handshake_ack_deadline = None;
+        self.pending_ack = None;
+        self.received_record_numbers.clear();
     }
 
     /// Abort the connection: flush all queued output, retransmission state, and
     /// disable timers so that no further packets are emitted.
     pub fn abort(&mut self) {
         self.queue_tx.clear();
-        self.flight_saved_records.clear();
-        self.timers.stop();
-        self.handshake_ack_deadline = None;
+        self.queued_data.clear();
+        self.cancel_flights();
     }
 
-    fn ack_processed_post_handshake_records(&mut self, incoming: &Incoming) -> Result<(), Error> {
-        // RFC 9147 section 7: ACK post-handshake retransmissions too, since
-        // the original ACK may have been lost. Do not process the update twice.
+    fn ack_processed_records(&mut self, incoming: &Incoming) -> Result<(), Error> {
+        // A selective retry of the client's final flight may omit Finished.
+        // ACK the new record numbers without processing the messages twice.
         let mut needs_ack = false;
         for record in incoming.records().iter() {
             let seq = record.record().sequence;
-            let is_post_handshake_record =
-                seq.epoch >= 3 && record.record().content_type == ContentType::Handshake;
+            let needs_response =
+                seq.epoch >= 3 || (seq.epoch == 2 && !self.is_client && self.release_app_data);
             // The record may also contain fresh messages, which are ACKed
             // once they have been processed.
             let already_processed = record
                 .handshakes()
                 .iter()
                 .all(|h| h.header.message_seq < self.peer_handshake_seq_no);
-            if is_post_handshake_record && already_processed {
+            if needs_response
+                && record.record().content_type == ContentType::Handshake
+                && already_processed
+            {
                 let recorded = self
                     .received_record_numbers
                     .try_push((seq.epoch as u64, seq.sequence_number))
@@ -1446,30 +1662,20 @@ impl Engine {
     ///
     /// ACK format: record_numbers_length(2) + N * (epoch(8) + sequence(8))
     pub fn send_ack(&mut self) -> Result<(), Error> {
-        self.send_ack_inner(false)
+        self.send_ack_records(PendingAck::Immediate)
     }
 
-    pub fn send_ack_retransmittable(&mut self) -> Result<(), Error> {
-        if !self.received_record_numbers.is_empty() {
-            self.flight_clear_resends();
+    fn send_ack_records(&mut self, pending: PendingAck) -> Result<(), Error> {
+        if self.write_closed {
+            self.received_record_numbers.clear();
+            return Ok(());
         }
-        self.send_ack_inner(true)
-    }
-
-    fn send_ack_inner(&mut self, save_fragment: bool) -> Result<(), Error> {
         if self.received_record_numbers.is_empty() {
             return Ok(());
         }
-
-        let entries = mem::take(&mut self.received_record_numbers);
-        self.send_ack_records(&entries, save_fragment)
-    }
-
-    fn send_ack_records(
-        &mut self,
-        record_numbers: &[(u64, u64)],
-        save_fragment: bool,
-    ) -> Result<(), Error> {
+        if self.config.max_queue_tx() == 0 {
+            return Err(Error::TransmitQueueFull);
+        }
         let epoch = if self.app_send_keys.is_some() {
             self.app_send_epoch
         } else {
@@ -1480,18 +1686,40 @@ impl Engine {
         // Config's minimum MTU (64) always leaves room for at least one entry.
         let overhead = 5 + 1 + self.suite_provider().tag_len() + 2;
         let max_entries = (self.config.mtu() - overhead) / 16;
-        for chunk in record_numbers.chunks(max_entries) {
-            self.create_ciphertext_record(ContentType::Ack, epoch, save_fragment, |fragment| {
+        let mut offset = match pending {
+            PendingAck::Partial { offset } => offset,
+            PendingAck::Immediate => 0,
+        };
+        let mut entries = mem::take(&mut self.received_record_numbers);
+        let mut result = Ok(());
+        for chunk in entries[offset..].chunks(max_entries) {
+            if !self.has_tx_capacity() {
+                break;
+            }
+            result = self.create_ciphertext_record(ContentType::Ack, epoch, false, |fragment| {
                 let len = (chunk.len() * 16) as u16;
                 fragment.extend_from_slice(&len.to_be_bytes());
                 for &(ep, seq) in chunk {
                     fragment.extend_from_slice(&ep.to_be_bytes());
                     fragment.extend_from_slice(&seq.to_be_bytes());
                 }
-            })?;
+            });
+            if result.is_err() {
+                break;
+            }
+            offset += chunk.len();
         }
-
-        Ok(())
+        self.pending_ack = match pending {
+            PendingAck::Partial { .. } => {
+                (offset < entries.len()).then_some(PendingAck::Partial { offset })
+            }
+            PendingAck::Immediate => {
+                entries.drain(..offset);
+                (!entries.is_empty()).then_some(PendingAck::Immediate)
+            }
+        };
+        self.received_record_numbers = entries;
+        result
     }
 
     /// Process an incoming ACK record, marking acknowledged flight entries.
@@ -1554,14 +1782,18 @@ impl Engine {
             debug!("Handshake flight ACKed; stopping retransmission");
             self.timers.stop_flight();
             self.flight_clear_resends();
-        } else if progress
-            && !self.flight_fast_retransmitted
-            && self.timers.request_resend(&mut self.rng)
-        {
-            // Share the timer's budget/backoff and allow only one fast retry,
-            // even if more ACK progress arrives while the flight is in transit.
-            self.flight_fast_retransmitted = true;
-            self.flight_resend("partial handshake ACK")?;
+        } else if progress && self.fast_retry != FastRetry::Used {
+            // Only holes below the highest acknowledged record demonstrate loss.
+            let records = &self.flight_saved_records;
+            let last = records
+                .iter()
+                .rposition(|e| e.acked && e.epoch == 2)
+                .expect("progress acknowledged an epoch-2 record");
+            if records[..last].iter().any(|e| !e.acked) {
+                self.fast_resend(last)?;
+            } else if self.fast_retry == FastRetry::Ready {
+                self.fast_retry = FastRetry::Pending;
+            }
         }
 
         // Rotate send keys only after the peer ACKs our KeyUpdate. Until then,
@@ -1573,7 +1805,6 @@ impl Engine {
             debug!("KeyUpdate ACKed; rotating send keys");
             self.update_send_keys()?;
             self.prev_app_send_keys = None;
-            self.key_update_in_flight = false;
             self.flight_clear_resends();
             self.timers.stop_flight();
         }
@@ -1590,53 +1821,7 @@ impl Engine {
     /// The server may already have application keys while awaiting the client's
     /// certificate and Finished.
     fn handshake_in_progress(&self) -> bool {
-        self.hs_send_keys.is_some() && !self.release_app_data
-    }
-
-    /// Check if the incoming handshake queue needs help (missing fragments/messages).
-    fn handshake_ack_help_needed(&self) -> bool {
-        let mut skip_handled = self
-            .queue_rx
-            .iter()
-            .flat_map(|i| i.records().iter())
-            .skip_while(|r| r.is_handled())
-            .take(MAX_DEFRAGMENT_PACKETS)
-            .flat_map(|r| r.handshakes().iter())
-            .skip_while(|h| h.is_handled())
-            .peekable();
-
-        let Some(first) = skip_handled.peek() else {
-            return false;
-        };
-
-        // If we're not seeing the expected message_seq, we're missing earlier fragments.
-        if first.header.message_seq != self.peer_handshake_seq_no {
-            return true;
-        }
-
-        // Check if the current message is complete
-        let wanted_seq = first.header.message_seq;
-        let wanted_length = first.header.length;
-        let mut last_fragment_end = 0;
-
-        for h in skip_handled {
-            if wanted_seq != h.header.message_seq {
-                continue;
-            }
-            // Overlap-tolerant: only flag help needed if there's an actual gap
-            if h.header.fragment_offset > last_fragment_end {
-                return true;
-            }
-            let end = h.header.fragment_offset + h.header.fragment_length;
-            if end > last_fragment_end {
-                last_fragment_end = end;
-            }
-            if last_fragment_end == wanted_length {
-                return false;
-            }
-        }
-
-        true
+        !self.write_closed && self.hs_send_keys.is_some() && !self.release_app_data
     }
 
     /// Check if there's a gap in the incoming handshake data that requires
@@ -1665,9 +1850,11 @@ impl Engine {
         let wanted_seq = first.header.message_seq;
         let wanted_length = first.header.length;
         let mut last_fragment_end = 0;
+        let mut saw_later_message = false;
 
         for h in skip_handled {
             if wanted_seq != h.header.message_seq {
+                saw_later_message |= h.header.message_seq > wanted_seq;
                 continue;
             }
             // Overlap-tolerant: only flag a gap if there's an actual gap
@@ -1683,68 +1870,65 @@ impl Engine {
             }
         }
 
-        false
+        // A later message reveals a missing tail even without a fragment gap
+        // inside the current message. Coalesced records may still fill it above.
+        saw_later_message
     }
 
-    /// Schedule a handshake ACK if we detect gaps or partial flights.
+    /// Schedule a handshake ACK if there are received records to acknowledge.
     fn maybe_schedule_handshake_ack(&mut self, now: Instant) {
         if !self.handshake_in_progress() {
             self.handshake_ack_deadline = None;
             return;
         }
 
-        if self.handshake_ack_deadline.is_some() {
+        // Plaintext records are never ACKed, so a gap behind one must not arm a
+        // zero-delay ACK. With nothing to send, it would rearm on every poll.
+        if self.received_record_numbers.is_empty() || self.pending_ack.is_some() {
             return;
         }
 
-        if !self.handshake_ack_help_needed() && self.received_record_numbers.is_empty() {
-            return;
-        }
-
-        // If we detect a gap (missing fragments/messages), send ACK immediately.
-        // Otherwise, use RTO/4 delay to allow piggybacking on the next flight.
-        let delay = if self.has_gap_in_incoming_handshake() {
-            Duration::from_millis(0)
-        } else {
-            (self.timers.rto() / 4).max(Duration::from_nanos(1))
+        let at = match self.handshake_ack_deadline {
+            Some(AckDeadline::Paced(_)) => return,
+            Some(AckDeadline::Initial(at)) if at <= now => return,
+            Some(AckDeadline::Initial(at)) => at,
+            None => self.next_ack_deadline(now),
         };
-
-        self.handshake_ack_deadline = Some(deadline(now, delay));
+        let at = if self.has_gap_in_incoming_handshake() {
+            now
+        } else {
+            at
+        };
+        self.handshake_ack_deadline = Some(AckDeadline::Initial(at));
     }
 
-    /// Flush a scheduled handshake ACK if the deadline has passed.
+    fn next_ack_deadline(&self, now: Instant) -> Instant {
+        deadline(now, (self.timers.rto() / 4).max(Duration::from_nanos(1)))
+    }
+
+    /// Resume queued ACKs before starting another scheduled handshake ACK.
     fn maybe_flush_handshake_ack(&mut self, now: Instant) -> Result<(), Error> {
-        let Some(ack_at) = self.handshake_ack_deadline else {
-            return Ok(());
+        let offset = match self.pending_ack.take() {
+            Some(PendingAck::Immediate) => return self.send_ack(),
+            Some(PendingAck::Partial { offset }) => offset,
+            None => {
+                if self.handshake_ack_deadline.is_none_or(|ack| now < ack.at()) {
+                    return Ok(());
+                }
+                0
+            }
         };
 
-        if now < ack_at {
-            return Ok(());
-        }
-
-        // Consumed prefixes have left queue_rx but still need acknowledging if
-        // the rest of the peer's flight was lost.
-        let record_numbers = self.received_record_numbers.clone();
-
         self.handshake_ack_deadline = None;
-
-        if record_numbers.is_empty() {
+        if !self.handshake_in_progress() || self.received_record_numbers.is_empty() {
             return Ok(());
         }
+        self.send_ack_records(PendingAck::Partial { offset })?;
 
-        if !self.handshake_in_progress() {
-            return Ok(());
+        // Pace from the last batch so a persistent gap cannot cause a busy loop.
+        if self.pending_ack.is_none() {
+            self.handshake_ack_deadline = Some(AckDeadline::Paced(self.next_ack_deadline(now)));
         }
-        self.send_ack_records(&record_numbers, false)?;
-
-        // A gap keeps `maybe_schedule_handshake_ack` wanting a zero-delay ACK.
-        // After we flush one, wait RTO/4 before arming another so poll/handle_timeout
-        // cannot busy-loop sending ACKs with the clock stuck (issue #213).
-        self.handshake_ack_deadline = Some(deadline(
-            now,
-            (self.timers.rto() / 4).max(Duration::from_nanos(1)),
-        ));
-
         Ok(())
     }
 
@@ -2035,7 +2219,7 @@ impl Engine {
         self.app_send_record_count = 0;
         self.aead_encryption_threshold =
             jittered_aead_threshold(self.config.aead_encryption_limit(), &mut self.rng);
-        self.needs_key_update = false;
+        self.pending_key_update = None;
 
         debug!("Send keys updated to epoch {}", self.app_send_epoch);
 
@@ -2074,20 +2258,21 @@ impl Engine {
 
     /// Create and send a KeyUpdate handshake message.
     ///
-    /// Arms the flight timer for retransmission. The KeyUpdate is sent on
-    /// the current app epoch. Send keys rotate only after its ACK arrives.
+    /// Send keys rotate only after an ACK. A response owed to a peer that
+    /// has since closed its write half is sent once, without a retry timer.
     pub fn create_key_update(&mut self, request: KeyUpdateRequest) -> Result<(), Error> {
-        // Set up retransmission
-        self.timers.begin_flight(&mut self.rng);
-        self.flight_clear_resends();
+        let await_ack = !self.peer_write_closed();
+        if await_ack {
+            self.timers.begin_flight(&mut self.rng);
+            self.flight_clear_resends();
+        }
 
         let msg_seq = self.next_handshake_seq_no;
-        self.next_handshake_seq_no += 1;
 
         let epoch = self.app_send_epoch;
 
         // Build the handshake message manually (12-byte DTLS header + 1-byte body)
-        self.create_ciphertext_record(ContentType::Handshake, epoch, true, |fragment| {
+        self.create_ciphertext_record(ContentType::Handshake, epoch, await_ack, |fragment| {
             // DTLS handshake header (12 bytes):
             // msg_type(1) + length(3) + message_seq(2) + fragment_offset(3) + fragment_length(3)
             fragment.push(MessageType::KeyUpdate.as_u8());
@@ -2099,12 +2284,10 @@ impl Engine {
             fragment.push(request.as_u8());
         })?;
 
-        self.key_update_in_flight = true;
+        self.next_handshake_seq_no += 1;
+        self.key_update_in_flight = await_ack;
 
-        debug!(
-            "KeyUpdate sent (request={:?}) on epoch {}, awaiting ACK before rotating send keys",
-            request, epoch
-        );
+        debug!("KeyUpdate sent (request={request:?}) on epoch {epoch}, await_ack={await_ack}");
 
         Ok(())
     }
@@ -2525,8 +2708,7 @@ impl RecordHandler for Engine {
             // Preserve duplicate-flight responses while discarding only the
             // plaintext record, including when protected records follow it.
             // After the handshake a plaintext ClientHello or Finished is stale
-            // or forged. It must not trigger a resend: the server's saved
-            // final ACK has no resend budget.
+            // or forged. It must not trigger a resend.
             let dupe_seq = record
                 .first_handshake()
                 .and_then(|handshake| handshake.dupe_triggers_resend());
@@ -2561,26 +2743,17 @@ impl RecordHandler for Engine {
                     handshake.header.msg_type != MessageType::NewSessionTicket
                         || handshake.header.message_seq >= self.peer_handshake_seq_no
                 });
-                if record.handshakes().len() != count {
-                    // The ACK below covers the whole record. A full queue drops
-                    // the fresh messages, so leave them for the peer to resend.
-                    let queue_is_full = self.queue_rx.len() >= self.config.max_queue_rx();
-                    if queue_is_full && !record.handshakes().is_empty() {
-                        self.push_buffer(record.into_buffer());
-                        return Ok(None);
-                    }
-
-                    // Re-ACK old tickets without discarding fresh messages beside them.
+                // An ACK covers the whole record. If fresh messages remain,
+                // wait for normal post-handshake processing to ACK them.
+                if count > 0 && record.handshakes().is_empty() {
                     let seq = record.record().sequence;
                     let _ = self
                         .received_record_numbers
                         .try_push((seq.epoch as u64, seq.sequence_number));
                     let ack = self.send_ack();
-                    if record.handshakes().is_empty() || ack.is_err() {
-                        self.push_buffer(record.into_buffer());
-                        ack?;
-                        return Ok(None);
-                    }
+                    self.push_buffer(record.into_buffer());
+                    ack?;
+                    return Ok(None);
                 }
                 Ok(Some(record))
             }
@@ -2603,7 +2776,7 @@ impl RecordHandler for Engine {
 
                 match description {
                     Some(0) => {
-                        self.close_notify_sequence.get_or_insert(sequence);
+                        self.receive_close_notify(sequence);
                         Ok(None)
                     }
                     Some(90) => Ok(None),
@@ -2963,11 +3136,11 @@ mod tests {
         }
     }
 
-    fn encrypted_key_update_record(seq: u16) -> Vec<u8> {
+    fn encrypted_key_update_record(seq: u16, message_seq: u16) -> Vec<u8> {
         let mut fragment = Vec::new();
         fragment.push(MessageType::KeyUpdate.as_u8());
         fragment.extend_from_slice(&1u32.to_be_bytes()[1..]);
-        fragment.extend_from_slice(&0u16.to_be_bytes());
+        fragment.extend_from_slice(&message_seq.to_be_bytes());
         fragment.extend_from_slice(&0u32.to_be_bytes()[1..]);
         fragment.extend_from_slice(&1u32.to_be_bytes()[1..]);
         fragment.push(KeyUpdateRequest::UpdateRequested.as_u8());
@@ -3051,22 +3224,158 @@ mod tests {
         engine.queue_rx.push_back(parsed_key_update(0));
         engine.received_record_numbers.push((2, 0));
         assert!(engine.has_gap_in_incoming_handshake());
-        engine.handshake_ack_deadline = Some(now);
+        engine.maybe_schedule_handshake_ack(now);
+        assert_eq!(engine.poll_timeout(now), now);
 
         engine
             .maybe_flush_handshake_ack(now)
             .expect("flush handshake ACK");
 
         assert_eq!(
-            engine.handshake_ack_deadline,
-            Some(deadline(now, engine.timers.rto() / 4))
+            engine.poll_timeout(now),
+            deadline(now, engine.timers.rto() / 4)
         );
-        assert!(engine.handshake_ack_deadline > Some(now));
+        assert!(engine.poll_timeout(now) > now);
+    }
+
+    #[test]
+    fn new_gap_promotes_delayed_prefix_ack_but_not_a_paced_ack() {
+        let now = Instant::now();
+        for server in [false, true] {
+            let mut engine = protected_test_engine();
+            engine.set_client(!server);
+            engine.release_app_data = false;
+            if !server {
+                engine.app_send_keys = None;
+            }
+            engine.peer_handshake_seq_no = 1;
+            engine.received_record_numbers.push((2, 0));
+            assert!(engine_packets(&mut engine, now).is_empty());
+            let delayed = engine.poll_timeout(now);
+            assert_eq!(delayed, now + engine.timers.rto() / 4);
+
+            let gap_at = now + engine.timers.rto() / 8;
+            engine
+                .insert_incoming(parsed_key_update_with_seq(2, 2))
+                .expect("queue later message");
+            assert!(engine_packets(&mut engine, gap_at).is_empty());
+            assert_eq!(
+                engine.poll_timeout(gap_at),
+                gap_at,
+                "new gap needs an immediate ACK"
+            );
+
+            engine.handle_timeout(gap_at).expect("ACK gap");
+            assert_eq!(engine_packets(&mut engine, gap_at).len(), 1);
+            let paced = gap_at + engine.timers.rto() / 4;
+            assert_eq!(engine.poll_timeout(gap_at), paced);
+            engine.handle_timeout(delayed).expect("old deadline");
+            assert!(engine_packets(&mut engine, delayed).is_empty());
+            assert_eq!(engine.poll_timeout(delayed), paced);
+        }
+    }
+
+    #[test]
+    fn later_message_exposes_missing_tail_of_fragmented_handshake() {
+        let now = Instant::now();
+        let mut sender = protected_test_engine();
+        sender.config = Arc::new(Config::builder().mtu(64).build().expect("minimum MTU"));
+        for (kind, length) in [(MessageType::Certificate, 60), (MessageType::Finished, 32)] {
+            sender
+                .create_handshake(kind, |body, _| {
+                    body.resize(length, 0);
+                    Ok(())
+                })
+                .expect("fragmented message");
+        }
+        let packets = engine_packets(&mut sender, now);
+        assert_eq!(packets.len(), 4);
+        let mut receiver = protected_test_engine();
+        receiver.release_app_data = false;
+        let mut secret = Buf::new();
+        secret.extend_from_slice(&[0x42; 32]);
+        receiver
+            .install_handshake_keys(&secret, &secret)
+            .expect("receive handshake keys");
+        receiver.parse_packet(&packets[0]).expect("first fragment");
+        assert!(engine_packets(&mut receiver, now).is_empty());
+        assert!(receiver.poll_timeout(now) > now);
+        receiver
+            .parse_packet(&packets[2])
+            .expect("next message without certificate tail");
+        assert!(engine_packets(&mut receiver, now).is_empty());
+        assert_eq!(receiver.poll_timeout(now), now);
+    }
+
+    #[test]
+    fn split_ack_pacing_starts_when_the_last_batch_is_queued() {
+        let now = Instant::now();
+        let mut engine = protected_test_engine();
+        engine.release_app_data = false;
+        engine.config = Arc::new(
+            Config::builder()
+                .mtu(64)
+                .max_queue_tx(1)
+                .build()
+                .expect("one slot"),
+        );
+        for n in 0..3 {
+            engine.received_record_numbers.push((2, n));
+        }
+        assert!(engine_packets(&mut engine, now).is_empty());
+        let first = engine.poll_timeout(now);
+        engine.handle_timeout(first).expect("first batch");
+        assert_eq!(engine_packets(&mut engine, first).len(), 1);
+        assert_eq!(engine.poll_timeout(first), first);
+
+        let late = first + engine.timers.rto() / 2;
+        engine
+            .handle_timeout(late)
+            .expect("resume second batch late");
+        assert_eq!(engine_packets(&mut engine, late).len(), 1);
+        assert_eq!(engine.poll_timeout(late), late + engine.timers.rto() / 4);
+    }
+
+    #[test]
+    fn plaintext_gap_does_not_arm_ack_until_a_protected_record_arrives() {
+        let now = Instant::now();
+        for server in [false, true] {
+            let mut engine = protected_test_engine();
+            engine.release_app_data = false;
+            if !server {
+                engine.app_send_keys = None;
+            }
+
+            // Anyone can inject this fragment before peer encryption is enabled.
+            engine.peer_encryption_enabled = false;
+            engine
+                .parse_packet(&plaintext_handshake(4))
+                .expect("queue forged fragment");
+            engine.peer_encryption_enabled = true;
+            assert!(engine.has_gap_in_incoming_handshake());
+
+            assert!(engine_packets(&mut engine, now).is_empty());
+            assert!(
+                engine.poll_timeout(now) > now,
+                "server={server}: nothing to ACK must not request an immediate wake"
+            );
+
+            engine.received_record_numbers.push((2, 0));
+            assert!(engine_packets(&mut engine, now).is_empty());
+            assert_eq!(engine.poll_timeout(now), now, "a gap is ACKed at once");
+            engine.handle_timeout(now).expect("flush ACK");
+            assert_eq!(engine_packets(&mut engine, now).len(), 1);
+            assert!(engine.poll_timeout(now) > now);
+        }
     }
 
     fn parsed_key_update(seq: u16) -> Incoming {
+        parsed_key_update_with_seq(seq, 0)
+    }
+
+    fn parsed_key_update_with_seq(seq: u16, message_seq: u16) -> Incoming {
         Incoming::parse_packet(
-            &encrypted_key_update_record(seq),
+            &encrypted_key_update_record(seq, message_seq),
             &mut PassthroughRecordHandler::default(),
             Some(Dtls13CipherSuite::AES_128_GCM_SHA256),
         )
@@ -3075,7 +3384,7 @@ mod tests {
     }
 
     fn parsed_key_update_with_app_data(key_update_seq: u16, app_seq: u16) -> Incoming {
-        let mut packet = encrypted_key_update_record(key_update_seq);
+        let mut packet = encrypted_key_update_record(key_update_seq, 0);
         packet.extend_from_slice(&encrypted_application_data_record(app_seq, b"app-data"));
         Incoming::parse_packet(
             &packet,
@@ -3369,7 +3678,7 @@ mod tests {
     #[test]
     fn partial_acks_share_timer_budget_and_allow_one_fast_retry_per_flight() {
         let now = Instant::now();
-        for retries in [0, 1, 3] {
+        for (retries, expected_resends) in [(0, 0), (1, 3), (3, 1)] {
             let mut engine = protected_test_engine();
             let config = Config::builder()
                 .flight_retries(retries)
@@ -3389,7 +3698,7 @@ mod tests {
             engine
                 .process_ack(&ack_for(&[(2, 1)]))
                 .expect("partial ACK");
-            assert_eq!(engine.hs_send_seq, if retries == 0 { 4 } else { 7 });
+            assert_eq!(engine.hs_send_seq, 4 + expected_resends);
             engine_packets(&mut engine, now);
             let next_seq = engine.hs_send_seq;
             engine
@@ -3408,8 +3717,43 @@ mod tests {
                 Err(Error::Timeout(crate::TimeoutError::Handshake))
             );
             engine.flight_begin(4);
-            assert!(!engine.flight_fast_retransmitted);
+            assert!(engine.fast_retry == FastRetry::Ready);
         }
+    }
+
+    #[test]
+    fn last_retry_recovers_both_a_gap_and_a_missing_suffix() {
+        let now = Instant::now();
+        let mut engine = protected_test_engine();
+        let config = Config::builder()
+            .flight_retries(1)
+            .build()
+            .expect("one retry");
+        engine.timers = HandshakeTimers::new(&config, &mut engine.rng);
+        engine.flight_begin(2);
+        for n in 0..3 {
+            engine
+                .create_ciphertext_record(ContentType::Handshake, 2, true, |fragment| {
+                    fragment.push(n)
+                })
+                .expect("save flight");
+        }
+        engine_packets(&mut engine, now);
+        engine
+            .process_ack(&ack_for(&[(2, 1)]))
+            .expect("only middle record arrived");
+        assert!(!engine_packets(&mut engine, now).is_empty());
+        let retry_deadline = engine.poll_timeout(now);
+        // The peer can only ACK the new transmissions of the two lost records.
+        engine
+            .process_ack(&ack_for(&[(2, 3), (2, 4)]))
+            .expect("ACK both retries");
+        assert!(engine_packets(&mut engine, now).is_empty());
+        engine
+            .handle_timeout(retry_deadline)
+            .expect("flight recovered before retry exhaustion");
+        assert!(engine_packets(&mut engine, retry_deadline).is_empty());
+        assert!(engine.flight_saved_records.is_empty());
     }
 
     #[test]
@@ -3448,6 +3792,24 @@ mod tests {
     }
 
     #[test]
+    fn abort_cancels_partial_handshake_acks_permanently() {
+        let now = Instant::now();
+        let mut engine = protected_test_engine();
+        engine.release_app_data = false;
+        engine.received_record_numbers.push((2, 0));
+        assert!(engine_packets(&mut engine, now).is_empty());
+        let at = engine.poll_timeout(now);
+        assert_eq!(at, now + engine.timers.rto() / 4);
+        engine.abort();
+        assert!(engine_packets(&mut engine, now).is_empty());
+        engine
+            .handle_timeout(at)
+            .expect("advance past cancelled ACK");
+        assert!(engine_packets(&mut engine, at).is_empty());
+        assert!(engine.poll_timeout(at) > at + Duration::from_secs(60));
+    }
+
+    #[test]
     fn consumed_prefix_gets_paced_acks_on_highest_epoch_for_both_roles() {
         let now = Instant::now();
         for server in [false, true] {
@@ -3466,7 +3828,7 @@ mod tests {
                 assert!(engine.queue_rx.is_empty());
                 engine.received_record_numbers.push((2, 0));
                 engine.maybe_schedule_handshake_ack(now);
-                let mut at = engine.handshake_ack_deadline.expect("delayed ACK");
+                let mut at = engine.poll_timeout(now);
                 assert_eq!(
                     at,
                     now + (engine.timers.rto() / 4).max(Duration::from_nanos(1))
@@ -3488,13 +3850,86 @@ mod tests {
     }
 
     #[test]
+    fn reordered_key_update_waits_for_processing_before_ack() {
+        let now = Instant::now();
+        let mut sender = protected_test_engine();
+        let mut server = protected_test_engine();
+        server.release_app_data = false;
+        sender.next_handshake_seq_no = 1;
+        sender
+            .create_key_update(KeyUpdateRequest::UpdateNotRequested)
+            .expect("send update after Finished");
+        for packet in engine_packets(&mut sender, now) {
+            server
+                .parse_packet(&packet)
+                .expect("update arrives before Finished");
+            assert!(engine_packets(&mut server, now).is_empty());
+        }
+        server.received_record_numbers.push((2, 0));
+        server.handle_timeout(now).expect("ACK handshake gap");
+        let partial = engine_packets(&mut server, now);
+        assert_eq!(partial.len(), 1);
+        server.advance_peer_handshake_seq();
+        server.send_ack().expect("ACK Finished");
+        server.release_application_data_retaining_handshake_keys();
+        for packet in partial.into_iter().chain(engine_packets(&mut server, now)) {
+            sender.parse_packet(&packet).expect("receive handshake ACK");
+            engine_packets(&mut sender, now);
+            assert!(sender.is_key_update_in_flight());
+        }
+        server
+            .next_handshake_no_transcript(MessageType::KeyUpdate, &mut Buf::new())
+            .expect("parse buffered update")
+            .expect("queued KeyUpdate");
+        server.update_recv_keys().expect("install receive keys");
+        server.send_ack().expect("ACK processed update");
+        for packet in engine_packets(&mut server, now) {
+            sender.parse_packet(&packet).expect("receive update ACK");
+            engine_packets(&mut sender, now);
+        }
+        assert_eq!(sender.app_send_epoch(), 4);
+    }
+
+    #[test]
+    fn prefix_ack_waits_for_more_batches_before_retrying_suffix() {
+        let now = Instant::now();
+        let mut engine = protected_test_engine();
+        engine.flight_begin(2);
+        for n in 0..3 {
+            engine
+                .create_ciphertext_record(ContentType::Handshake, 2, true, |fragment| {
+                    fragment.push(n)
+                })
+                .expect("save flight");
+        }
+        engine_packets(&mut engine, now);
+        let original = engine.poll_timeout(now);
+        engine
+            .process_ack(&ack_for(&[(2, 0)]))
+            .expect("first batch");
+        assert!(engine_packets(&mut engine, now).is_empty());
+        let retry = engine.poll_timeout(now);
+        assert!(now < retry && retry < original);
+        engine.handle_timeout(retry).expect("retry missing suffix");
+        assert!(!engine_packets(&mut engine, retry).is_empty());
+        assert_eq!(engine.hs_send_seq, 5);
+    }
+
+    #[test]
     fn ack_batches_fit_mtu_and_acknowledge_every_retained_record() {
         let now = Instant::now();
-        for (mtu, count, expected_packets) in [(220, 13, 2), (64, 13, 7), (220, 32, 3)] {
-            for mode in 0..3 {
-                let config = Arc::new(Config::builder().mtu(mtu).build().expect("small MTU"));
+        for (mtu, count, expected_packets) in
+            [(220, 13, 2), (64, 13, 7), (220, 32, 3), (64, 32, 16)]
+        {
+            for partial in [false, true] {
                 let mut sender = protected_test_engine();
-                sender.config = Arc::clone(&config);
+                sender.config = Arc::new(
+                    Config::builder()
+                        .mtu(mtu)
+                        .max_queue_tx(32)
+                        .build()
+                        .expect("sender"),
+                );
                 sender.flight_begin(2);
                 for n in 0..count {
                     sender
@@ -3505,48 +3940,61 @@ mod tests {
                 }
                 engine_packets(&mut sender, now);
                 let mut receiver = protected_test_engine();
-                receiver.config = config;
+                receiver.config = Arc::new(
+                    Config::builder()
+                        .mtu(mtu)
+                        .max_queue_tx(3)
+                        .build()
+                        .expect("receiver"),
+                );
                 receiver.timers.stop();
                 assert!(receiver.queue_rx.is_empty());
                 for seq in 0..count {
                     receiver.received_record_numbers.push((2, seq as u64));
                 }
-                let at = match mode {
-                    0 => {
-                        receiver.release_app_data = false;
-                        receiver.maybe_schedule_handshake_ack(now);
-                        let at = receiver.handshake_ack_deadline.expect("delayed ACK");
-                        receiver.handle_timeout(at).expect("flush retained ACKs");
-                        at
-                    }
-                    1 => {
-                        receiver.send_ack().expect("send ACKs");
-                        now
-                    }
-                    _ => {
-                        receiver.send_ack_retransmittable().expect("save ACKs");
-                        now
-                    }
+                let at = if partial {
+                    receiver.release_app_data = false;
+                    receiver.maybe_schedule_handshake_ack(now);
+                    let at = receiver.poll_timeout(now);
+                    receiver.handle_timeout(at).expect("flush retained ACKs");
+                    at
+                } else {
+                    receiver.send_ack().expect("send ACKs");
+                    now
                 };
-                let packets = engine_packets(&mut receiver, at);
-                assert_eq!(packets.len(), expected_packets, "mtu={mtu}, mode={mode}");
+                let mut packets = Vec::new();
+                for _ in 0..expected_packets {
+                    let batch = engine_packets(&mut receiver, at);
+                    assert!((1..=3).contains(&batch.len()));
+                    packets.extend(batch);
+                    if receiver.poll_timeout(at) > at {
+                        break;
+                    }
+                    receiver.handle_timeout(at).expect("resume queued ACKs");
+                }
+                assert!(receiver.poll_timeout(at) > at);
+                assert_eq!(
+                    packets.len(),
+                    expected_packets,
+                    "mtu={mtu}, partial={partial}"
+                );
                 for packet in &packets {
                     assert!(packet.len() <= mtu, "ACK datagram exceeds MTU");
                     sender.parse_packet(packet).expect("decrypt split ACK");
-                    engine_packets(&mut sender, at);
+                    assert!(
+                        engine_packets(&mut sender, at).is_empty(),
+                        "in-order ACK batches must not cause retries"
+                    );
                 }
+                assert!(sender.poll_timeout(at) > at + Duration::from_secs(60));
                 assert!(
                     sender.flight_saved_records.is_empty(),
                     "ACK every retained number"
                 );
-                if mode == 2 {
-                    receiver
-                        .flight_resend("repeat ACK batches")
-                        .expect("resend ACKs");
-                    for packet in engine_packets(&mut receiver, at) {
-                        assert!(packet.len() <= mtu, "retransmitted ACK exceeds MTU");
-                    }
-                }
+                assert_eq!(
+                    receiver.received_record_numbers.len(),
+                    if partial { count } else { 0 }
+                );
             }
         }
     }
@@ -3727,20 +4175,62 @@ mod tests {
         peer.parse_packet(&packet)
             .expect("receive old ticket and fresh update");
 
-        let acked = !engine_packets(&mut peer, now).is_empty();
+        assert!(
+            engine_packets(&mut peer, now).is_empty(),
+            "must not ACK before processing the update"
+        );
         let queued = peer.queue_rx.iter().any(|entry| {
             entry.first().first_handshake().is_some_and(|h| {
                 h.header.msg_type == MessageType::KeyUpdate && h.header.message_seq == update_seq
             })
         });
-        assert!(!acked || queued, "ACK retired a discarded KeyUpdate");
-        acked
+        assert_eq!(queued, !queue_is_full);
+        if peer
+            .next_handshake_no_transcript(MessageType::KeyUpdate, &mut Buf::new())
+            .expect("check for in-order update")
+            .is_some()
+        {
+            peer.update_recv_keys().expect("install receive keys");
+            peer.send_ack().expect("ACK update");
+        }
+        !engine_packets(&mut peer, now).is_empty()
     }
 
     #[test]
-    fn reordered_update_beside_old_ticket_is_retained_if_acked() {
+    fn reordered_update_beside_old_ticket_waits_for_missing_messages() {
         // Tickets 1 through 9 are still in transit.
-        acks_fresh_update_beside_old_ticket(false, 10);
+        assert!(!acks_fresh_update_beside_old_ticket(false, 10));
+    }
+
+    #[test]
+    fn completed_handshake_leaves_ack_capacity_for_first_key_update() {
+        let now = Instant::now();
+        let mut sender = protected_test_engine();
+        let mut client = protected_test_engine();
+        client.set_client(true);
+        client.release_app_data = false;
+        for n in 0..client.received_record_numbers.capacity() {
+            client.received_record_numbers.push((2, n as u64));
+        }
+        client.release_application_data();
+        sender
+            .create_key_update(KeyUpdateRequest::UpdateNotRequested)
+            .expect("first update");
+        for packet in engine_packets(&mut sender, now) {
+            client.parse_packet(&packet).expect("receive update");
+            engine_packets(&mut client, now);
+        }
+        client
+            .next_handshake_no_transcript(MessageType::KeyUpdate, &mut Buf::new())
+            .expect("parse update")
+            .expect("queued update");
+        client.update_recv_keys().expect("install receive keys");
+        client.send_ack().expect("ACK update");
+        for packet in engine_packets(&mut client, now) {
+            sender.parse_packet(&packet).expect("receive ACK");
+            engine_packets(&mut sender, now);
+        }
+        assert_eq!(sender.app_send_epoch(), 4);
     }
 
     fn key_update_ack_after_retransmission(lost: bool) {
@@ -3763,8 +4253,8 @@ mod tests {
         );
         peer.advance_peer_handshake_seq();
         peer.update_recv_keys().expect("rotate peer receive keys");
-        peer.send_ack_retransmittable()
-            .expect("ACK original KeyUpdate");
+        let original_numbers = peer.received_record_numbers.clone();
+        peer.send_ack().expect("ACK original KeyUpdate");
         let original_ack = engine_packets(&mut peer, now);
         assert!(!original_ack.is_empty());
 
@@ -3785,10 +4275,10 @@ mod tests {
                 engine_packets(&mut peer, later);
             }
             // Model a peer repeating the original ACK after the first copy was lost.
-            peer.flight_resend("repeat KeyUpdate ACK")
-                .expect("resend saved ACK");
+            peer.received_record_numbers = original_numbers;
+            peer.send_ack().expect("repeat KeyUpdate ACK");
             let replies = engine_packets(&mut peer, later);
-            assert!(!replies.is_empty(), "peer must retransmit its saved ACK");
+            assert!(!replies.is_empty(), "peer must repeat its ACK");
             replies
         } else {
             original_ack
@@ -3882,22 +4372,17 @@ mod tests {
     }
 
     #[test]
-    fn plaintext_and_ack_retransmissions_do_not_exhaust_history() {
+    fn plaintext_retransmissions_do_not_exhaust_history() {
         let now = Instant::now();
         let mut engine = protected_test_engine();
         engine
             .create_plaintext_record(ContentType::Handshake, true, |fragment| fragment.push(0))
             .expect("save plaintext record");
-        engine
-            .create_ciphertext_record(ContentType::Ack, 3, true, |fragment| {
-                fragment.extend_from_slice(&[0, 0]);
-            })
-            .expect("save ACK record");
         engine_packets(&mut engine, now);
         for _ in 0..MAX_PREVIOUS_TRANSMISSIONS + 2 {
             engine
                 .flight_resend("duplicate triggers resend")
-                .expect("unbounded ACK resend");
+                .expect("unbounded plaintext resend");
             engine_packets(&mut engine, now);
         }
         assert!(

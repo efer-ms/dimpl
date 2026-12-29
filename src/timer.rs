@@ -83,13 +83,17 @@ impl HandshakeTimers {
         self.backoff.rto()
     }
 
+    pub fn has_retries_left(&self) -> bool {
+        self.backoff.can_retry()
+    }
+
     /// Reserve a retry for a saved flight. Emission arms its next timeout.
     ///
     /// After the handshake finishes, resending the final flight in answer to
     /// peer retransmissions ignores the remaining budget (RFC 6347 §4.2.4).
     pub fn request_resend(&mut self, rng: &mut SeededRng) -> bool {
         let final_flight = self.handshake == Timeout::Disabled && self.flight == Timeout::Disabled;
-        if self.flight == Timeout::Unarmed || !(final_flight || self.backoff.can_retry()) {
+        if self.flight == Timeout::Unarmed || !(final_flight || self.has_retries_left()) {
             return false;
         }
         self.backoff.attempt(rng);

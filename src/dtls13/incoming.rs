@@ -8,6 +8,8 @@ use crate::buffer::{Buf, TmpBuf};
 use crate::dtls13::message::{ContentType, Dtls13CipherSuite, Dtls13Record, Handshake, Sequence};
 use crate::{Error, InternalError};
 
+pub const MAX_RECORDS_PER_DATAGRAM: usize = 16;
+
 /// Records in one datagram that may fail decryption before the rest of the
 /// datagram is discarded unread. Bounds the work a forged datagram can cause.
 const MAX_DECRYPT_FAILURES: usize = 4;
@@ -24,7 +26,7 @@ impl Incoming {
         &self.records
     }
 
-    pub fn records_mut(&mut self) -> &mut ArrayVec<Record, 16> {
+    pub fn records_mut(&mut self) -> &mut ArrayVec<Record, MAX_RECORDS_PER_DATAGRAM> {
         &mut self.records.records
     }
 
@@ -80,7 +82,7 @@ impl Incoming {
 /// A number of records parsed from a single UDP packet.
 #[derive(Debug)]
 pub struct Records {
-    pub records: ArrayVec<Record, 16>,
+    pub records: ArrayVec<Record, MAX_RECORDS_PER_DATAGRAM>,
 }
 
 impl Records {
@@ -90,7 +92,7 @@ impl Records {
         cs: Option<Dtls13CipherSuite>,
         decrypt_failures: &mut usize,
     ) -> Result<Records, InternalError> {
-        let mut parsed_records: ArrayVec<Record, 16> = ArrayVec::new();
+        let mut parsed_records = ArrayVec::new();
         let result =
             Self::parse_records(packet, decrypt, cs, decrypt_failures, &mut parsed_records);
         if let Err(error) = result {
@@ -117,7 +119,7 @@ impl Records {
         decrypt: &mut dyn RecordHandler,
         cs: Option<Dtls13CipherSuite>,
         decrypt_failures: &mut usize,
-        parsed_records: &mut ArrayVec<Record, 16>,
+        parsed_records: &mut ArrayVec<Record, MAX_RECORDS_PER_DATAGRAM>,
     ) -> Result<(), InternalError> {
         // Find record boundaries and copy each record ONCE from the packet
         while !packet.is_empty() {

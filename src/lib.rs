@@ -878,6 +878,9 @@ impl Dtls {
     /// Once the version is selected, data sent before handshake completion is
     /// buffered internally and returns `Ok(data.len())`. An empty slice also
     /// returns `Ok(0)` on success; this does not indicate handshake readiness.
+    ///
+    /// A DTLS 1.3 endpoint still flushing buffered data queues later sends
+    /// behind it. Drive the returned timeouts to finish flushing in order.
     pub fn send_application_data(&mut self, data: &[u8]) -> Result<usize, Error> {
         // unwrap is ok, we only have an Option to deal with pending auto.
         let inner = self.inner.as_mut().unwrap();
@@ -898,9 +901,10 @@ impl Dtls {
 
     /// Initiate graceful shutdown by sending a `close_notify` alert.
     ///
-    /// **Connected** (`AwaitApplicationData`): queues a `close_notify` alert;
-    /// the next [`poll_output`](Self::poll_output) cycle yields it as
-    /// [`Output::Packet`].
+    /// **Connected** (`AwaitApplicationData`): queues a `close_notify` alert.
+    /// A DTLS 1.3 endpoint flushes previously accepted data before the alert.
+    /// Continue polling and driving timeouts until [`poll_output`](Self::poll_output)
+    /// yields the alert as [`Output::Packet`].
     ///
     /// **Handshake in progress**: aborts immediately without sending an
     /// alert (no authenticated channel exists). Subsequent calls to

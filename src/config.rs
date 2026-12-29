@@ -471,6 +471,9 @@ impl ConfigBuilder {
     /// Timer-driven, duplicate-triggered, and DTLS 1.3 partial-ACK-triggered
     /// retransmissions share this budget. At most one partial-ACK-triggered
     /// retry is sent per flight; subsequent recovery uses the flight timer.
+    /// DTLS 1.3 retries gaps immediately. For an acknowledged prefix, it
+    /// waits up to a quarter of the current RTO for more ACK batches.
+    /// The last retry covers all unacknowledged records, including any suffix.
     /// Once the handshake has completed locally, the final flight is still
     /// resent in answer to the peer's retransmitted final flight, as
     /// RFC 6347 §4.2.4 requires. Also governs DTLS 1.3 KeyUpdate flights.
@@ -528,6 +531,11 @@ impl ConfigBuilder {
     }
 
     /// Set the maximum number of AEAD encryptions before triggering a KeyUpdate.
+    ///
+    /// At a limit of one, a lone DTLS 1.3 ACK counts toward the limit but
+    /// defers the update trigger until the next encryption to avoid an ACK loop.
+    /// After the peer sends `close_notify`, it cannot acknowledge further
+    /// updates. Finish any remaining writes and close the connection promptly.
     ///
     /// Defaults to 2^23 (8,388,608).
     pub fn aead_encryption_limit(mut self, limit: u64) -> Self {

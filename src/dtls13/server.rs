@@ -52,7 +52,6 @@ use crate::dtls13::message::HRR_RANDOM;
 use crate::dtls13::message::KeyShareEntry;
 use crate::dtls13::message::KeyShareHelloRetryRequest;
 use crate::dtls13::message::KeyShareServerHello;
-use crate::dtls13::message::KeyUpdateRequest;
 use crate::dtls13::message::MessageType;
 use crate::dtls13::message::NamedGroup;
 use crate::dtls13::message::ProtocolVersion;
@@ -101,9 +100,6 @@ pub struct Server {
     /// Local events.
     local_events: VecDeque<LocalEvent>,
 
-    /// Data that is sent before we are connected.
-    queued_data: Vec<Buf>,
-
     /// Active key exchange state (ECDHE).
     active_key_exchange: Option<Box<dyn ActiveKeyExchange>>,
 
@@ -128,9 +124,6 @@ pub struct Server {
     /// Cookie secret for HMAC-based DoS protection.
     cookie_secret: Option<[u8; 32]>,
 
-    /// Whether we need to respond with our own KeyUpdate.
-    pending_key_update_response: bool,
-
     /// When true, a ClientHello without DTLS 1.3 in `supported_versions`
     /// returns [`Error::Dtls12Fallback`] instead of a security error.
     /// Used by the auto-sense server path.
@@ -154,6 +147,7 @@ enum State {
     AwaitCertificateVerify,
     AwaitFinished,
     AwaitApplicationData,
+    Draining,
     HalfClosedLocal,
     Closed,
 }
@@ -193,7 +187,6 @@ impl Server {
             defragment_buffer,
             last_now: now,
             local_events: VecDeque::new(),
-            queued_data: Vec::new(),
             active_key_exchange: None,
             shared_secret: None,
             handshake_secret: None,
@@ -202,7 +195,6 @@ impl Server {
             client_auth_requested: false,
             hello_retry: false,
             cookie_secret,
-            pending_key_update_response: false,
             auto_mode,
             retained_hello: VecDeque::with_capacity(10),
         }
@@ -241,7 +233,7 @@ impl Server {
     }
 
     pub fn is_closing(&self) -> bool {
-        (matches!(self.state, State::HalfClosedLocal | State::Closed) && !self.is_closed())
+        (self.state.local_shutdown_started() && !self.is_closed())
             || self.engine.close_notify_pending()
     }
 
@@ -308,7 +300,14 @@ impl Server {
                 }
             }
         }
-        self.engine.poll_output(buf, self.last_now)
+        match self.engine.poll_output(buf, self.last_now) {
+            Output::Timeout(_)
+                if self.state == State::Draining && self.engine.alert_waiting_for_capacity() =>
+            {
+                Output::Timeout(self.last_now)
+            }
+            output => output,
+        }
     }
 
     /// Handle a timeout event.
@@ -329,38 +328,18 @@ impl Server {
         Ok(())
     }
 
-    fn initiate_key_update(&mut self) -> Result<(), Error> {
-        self.engine
-            .create_key_update(KeyUpdateRequest::UpdateRequested)
-    }
-
     /// Send application data when the server is connected.
     pub fn send_application_data(&mut self, data: &[u8]) -> Result<(), Error> {
-        if self.state == State::Closed || self.state == State::HalfClosedLocal {
+        if self.state.local_shutdown_started() {
             return Err(Error::ConnectionClosed);
         }
 
-        if self.state != State::AwaitApplicationData {
-            self.queued_data.push(data.to_buf());
-            return Ok(());
-        }
-
-        let epoch = self.engine.app_send_epoch();
-        self.engine.create_ciphertext_record(
-            ContentType::ApplicationData,
-            epoch,
-            false,
-            |body| {
-                body.extend_from_slice(data);
-            },
-        )?;
-
-        Ok(())
+        self.engine.send_application_data(data)
     }
 
     /// Initiate graceful shutdown by sending a `close_notify` alert.
     pub fn close(&mut self) -> Result<(), Error> {
-        if self.state == State::Closed || self.state == State::HalfClosedLocal {
+        if self.state.local_shutdown_started() {
             return Ok(());
         }
         if self.state != State::AwaitApplicationData {
@@ -368,19 +347,18 @@ impl Server {
             self.state = State::Closed;
             return Ok(());
         }
-        let epoch = self.engine.app_send_epoch();
-        self.engine
-            .create_ciphertext_record(ContentType::Alert, epoch, false, |body| {
-                body.push(1); // level: legacy (ignored in DTLS 1.3)
-                body.push(0); // description: close_notify
-            })?;
-        self.engine.cancel_flights();
-        self.state = if self.engine.close_notify_received() {
+        self.state = self.flush_before_close()?;
+        Ok(())
+    }
+
+    fn flush_before_close(&mut self) -> Result<State, Error> {
+        Ok(if !self.engine.flush_before_close()? {
+            State::Draining
+        } else if self.engine.close_notify_received() {
             State::Closed
         } else {
             State::HalfClosedLocal
-        };
-        Ok(())
+        })
     }
 
     fn make_progress(&mut self) -> Result<(), InternalError> {
@@ -413,9 +391,14 @@ impl State {
             State::AwaitCertificateVerify => "AwaitCertificateVerify",
             State::AwaitFinished => "AwaitFinished",
             State::AwaitApplicationData => "AwaitApplicationData",
+            State::Draining => "Draining",
             State::HalfClosedLocal => "HalfClosedLocal",
             State::Closed => "Closed",
         }
+    }
+
+    fn local_shutdown_started(self) -> bool {
+        matches!(self, Self::Draining | Self::HalfClosedLocal | Self::Closed)
     }
 
     fn make_progress(self, server: &mut Server) -> Result<Self, InternalError> {
@@ -430,7 +413,7 @@ impl State {
             State::AwaitCertificate => self.await_certificate(server),
             State::AwaitCertificateVerify => self.await_certificate_verify(server),
             State::AwaitFinished => self.await_finished(server),
-            State::AwaitApplicationData => self.await_application_data(server),
+            State::AwaitApplicationData | State::Draining => self.await_application_data(server),
             State::HalfClosedLocal => self.half_closed_local(server),
             State::Closed => Ok(self),
         }
@@ -1047,7 +1030,7 @@ impl State {
         }
 
         // ACK the client's epoch-2 flight so it stops retransmitting
-        server.engine.send_ack_retransmittable()?;
+        server.engine.send_ack()?;
 
         // Stop flight timers - handshake complete
         server.engine.flight_stop_resend_timers();
@@ -1080,68 +1063,13 @@ impl State {
     }
 
     fn await_application_data(self, server: &mut Server) -> Result<Self, InternalError> {
-        // Auto-trigger KeyUpdate when AEAD encryption limit is reached
-        if server.engine.needs_key_update() && !server.engine.is_key_update_in_flight() {
-            server.initiate_key_update()?;
+        server
+            .engine
+            .progress_key_update(&mut server.defragment_buffer, self == Self::Draining)?;
+        if self == Self::Draining {
+            return Ok(server.flush_before_close()?);
         }
-
-        // Send queued application data
-        if !server.queued_data.is_empty() {
-            let epoch = server.engine.app_send_epoch();
-            debug!(
-                "Sending queued application data: {}",
-                server.queued_data.len()
-            );
-            for data in server.queued_data.drain(..) {
-                server.engine.create_ciphertext_record(
-                    ContentType::ApplicationData,
-                    epoch,
-                    false,
-                    |body| {
-                        body.extend_from_slice(&data);
-                    },
-                )?;
-            }
-        }
-
-        // Send pending KeyUpdate response before processing new KeyUpdates
-        if server.pending_key_update_response {
-            server
-                .engine
-                .create_key_update(KeyUpdateRequest::UpdateNotRequested)?;
-            server.pending_key_update_response = false;
-        }
-
-        // Check for incoming KeyUpdate
-        if server.engine.has_complete_handshake(MessageType::KeyUpdate) {
-            let maybe = server.engine.next_handshake_no_transcript(
-                MessageType::KeyUpdate,
-                &mut server.defragment_buffer,
-            )?;
-
-            if let Some(handshake) = maybe {
-                let Body::KeyUpdate(request) = handshake.body else {
-                    unreachable!()
-                };
-
-                // Install new recv keys
-                server.engine.update_recv_keys()?;
-
-                // ACK the KeyUpdate record
-                server.engine.send_ack()?;
-
-                // If peer requested us to update, schedule our own KeyUpdate
-                if request == KeyUpdateRequest::UpdateRequested
-                    && !server.engine.is_key_update_in_flight()
-                {
-                    server.pending_key_update_response = true;
-                }
-
-                server.engine.advance_peer_handshake_seq();
-                debug!("Received KeyUpdate (request={:?})", request);
-            }
-        }
-
+        server.engine.flush_queued_data()?;
         Ok(self)
     }
 
@@ -1438,6 +1366,103 @@ fn handshake_create_certificate_request(body: &mut Buf) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(all(feature = "rcgen", any(feature = "aws-lc-rs", feature = "rust-crypto")))]
+    fn key_update_response_precedes_buffered_data_with_one_slot() {
+        for close in [false, true] {
+            assert_key_update_before_data(close);
+        }
+    }
+
+    #[cfg(all(feature = "rcgen", any(feature = "aws-lc-rs", feature = "rust-crypto")))]
+    fn assert_key_update_before_data(close: bool) {
+        use crate::certificate::generate_self_signed_certificate;
+        use crate::dtls13::message::KeyUpdateRequest;
+
+        let now = Instant::now();
+        // The ACK and KeyUpdate cannot share a datagram at the minimum MTU.
+        let config = Arc::new(
+            Config::builder()
+                .mtu(64)
+                .max_queue_tx(1)
+                .build()
+                .expect("config"),
+        );
+        let cert = generate_self_signed_certificate().expect("certificate");
+        let mut server = Server::new(config.clone(), cert.clone(), now);
+        for n in 0..3 {
+            server.send_application_data(&[n; 42]).expect("buffer data");
+        }
+        let mut peer = Engine::new(config, cert);
+        peer.set_client(true);
+        let mut secret = Buf::new();
+        secret.extend_from_slice(&[0x42; 32]);
+        for engine in [&mut server.engine, &mut peer] {
+            engine.set_cipher_suite(Dtls13CipherSuite::AES_128_GCM_SHA256);
+            engine
+                .install_application_keys(&secret, &secret)
+                .expect("keys");
+            engine.enable_peer_encryption().expect("enable encryption");
+            engine.release_application_data();
+        }
+        server.state = State::AwaitApplicationData;
+        peer.create_key_update(KeyUpdateRequest::UpdateRequested)
+            .expect("request update");
+        let mut buf = [0; 256];
+        let Output::Packet(request) = peer.poll_output(&mut buf, now) else {
+            panic!("missing request");
+        };
+        server.handle_packet(request).expect("receive update");
+        assert!(matches!(
+            peer.poll_output(&mut buf, now),
+            Output::Timeout(_)
+        ));
+
+        // Each poll cycle carries exactly one packet: ACK, response, then data.
+        let last = if close { 5 } else { 4 };
+        for step in 0..=last {
+            let Output::Packet(packet) = server.poll_output(&mut buf) else {
+                panic!("missing packet at step {step}");
+            };
+            peer.parse_packet(packet).expect("receive server packet");
+            if step == 5 {
+                assert!(matches!(
+                    peer.poll_output(&mut buf, now),
+                    Output::CloseNotify
+                ));
+            } else if step >= 2 {
+                let Output::ApplicationData(data) = peer.poll_output(&mut buf, now) else {
+                    panic!("missing buffered data");
+                };
+                assert_eq!(data, &[step - 2; 42]);
+            }
+            assert!(matches!(
+                peer.poll_output(&mut buf, now),
+                Output::Timeout(_)
+            ));
+            assert_eq!(
+                peer.app_send_epoch(),
+                4,
+                "first packet must ACK the request"
+            );
+            if step == 1 {
+                assert!(peer.has_complete_handshake(MessageType::KeyUpdate));
+            }
+            let Output::Timeout(at) = server.poll_output(&mut buf) else {
+                panic!("expected timeout after filling the only slot");
+            };
+            if close && step == 0 {
+                assert_eq!(at, now);
+                server.close().expect("close before response timeout");
+            } else if step < last {
+                assert_eq!(at, now);
+                server.handle_timeout(at).expect("resume control and data");
+            } else {
+                assert!(at > now);
+            }
+        }
+    }
 
     #[test]
     #[cfg(all(feature = "rcgen", any(feature = "aws-lc-rs", feature = "rust-crypto")))]

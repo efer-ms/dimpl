@@ -97,6 +97,11 @@ provided buffer:
 - `ApplicationData(&[u8])`: plaintext received from peer
 - `CloseNotify`: peer sent a `close_notify` alert (graceful shutdown)
 
+A DTLS 1.3 endpoint may need multiple poll cycles to flush data accepted before
+the handshake finished. Later sends remain in order, and `close()` queues the
+alert behind that data. Keep driving the returned timeouts, including immediate
+ones, during shutdown.
+
 ## Error handling
 
 Every `Error` returned by the public API ([`handle_packet`][handle_packet],

@@ -635,6 +635,250 @@ fn dtls13_key_update_high_frequency() {
     );
 }
 
+fn connected_with_limits(client_limit: u64, server_limit: u64) -> (Dtls, Dtls, Instant) {
+    use dimpl::certificate::generate_self_signed_certificate;
+
+    let now = Instant::now();
+    let endpoint = |limit| {
+        Dtls::new_13(
+            Arc::new(
+                Config::builder()
+                    .aead_encryption_limit(limit)
+                    .build()
+                    .expect("limit"),
+            ),
+            generate_self_signed_certificate().expect("certificate"),
+            now,
+        )
+    };
+    let mut client = endpoint(client_limit);
+    client.set_active(true);
+    let mut server = endpoint(server_limit);
+    let now = complete_dtls13_handshake(&mut client, &mut server, now);
+    (client, server, now)
+}
+
+#[test]
+fn peer_close_stops_key_update_retries_but_not_application_writes() {
+    for sender_is_client in [false, true] {
+        for in_flight in [false, true] {
+            let (mut client, mut server, now) = connected_with_limits(1, 1);
+            let (sender, peer) = if sender_is_client {
+                (&mut client, &mut server)
+            } else {
+                (&mut server, &mut client)
+            };
+            drain_outputs(sender);
+            drain_outputs(peer);
+            let mut crossing = Vec::new();
+            if in_flight {
+                sender
+                    .send_application_data(b"trigger")
+                    .expect("trigger update");
+                let trigger = drain_outputs(sender);
+                assert_eq!(trigger.timeout, Some(now));
+                for packet in trigger.packets {
+                    peer.handle_packet(&packet).expect("receive trigger");
+                    assert_eq!(drain_outputs(peer).app_data, [b"trigger".to_vec()]);
+                }
+                sender.handle_timeout(now).expect("start update");
+                crossing = drain_outputs(sender).packets;
+                assert_eq!(crossing.len(), 1);
+            }
+            peer.close().expect("peer closes first");
+            let close = drain_outputs(peer);
+            assert_eq!(close.packets.len(), 1);
+            for packet in crossing {
+                peer.handle_packet(&packet).expect("update crossed close");
+                assert!(drain_outputs(peer).packets.is_empty());
+            }
+            sender.handle_packet(&close.packets[0]).expect("peer close");
+            let closed = drain_outputs(sender);
+            assert!(closed.close_notify);
+            assert!(closed.packets.is_empty());
+            sender
+                .send_application_data(b"last")
+                .expect("half-open write");
+            let output = drain_outputs(sender);
+            assert_eq!(output.packets.len(), 1);
+            peer.handle_packet(&output.packets[0])
+                .expect("receive data");
+            assert_eq!(drain_outputs(peer).app_data, [b"last".to_vec()]);
+            let mut deadline = output.timeout.expect("next deadline");
+            for _ in 0..16 {
+                if deadline > now + Duration::from_secs(300) {
+                    break;
+                }
+                sender.handle_timeout(deadline).expect("half-open timer");
+                let output = drain_outputs(sender);
+                assert!(output.packets.is_empty(), "unexpected KeyUpdate or retry");
+                deadline = output.timeout.expect("next deadline");
+            }
+            assert!(deadline > now + Duration::from_secs(300));
+            sender.close().expect("finish shutdown");
+            assert_eq!(drain_outputs(sender).packets.len(), 1);
+            assert!(sender.is_closed());
+        }
+    }
+}
+
+#[test]
+fn peer_request_takes_priority_over_unsent_automatic_update() {
+    let (mut client, mut server, now) = connected_with_limits(1, 1);
+    drain_outputs(&mut client);
+    drain_outputs(&mut server);
+    for endpoint in [&mut client, &mut server] {
+        endpoint.send_application_data(b"trigger").expect("trigger");
+        assert_eq!(drain_outputs(endpoint).timeout, Some(now));
+    }
+    client.handle_timeout(now).expect("initiate update");
+    let request = drain_outputs(&mut client);
+    assert_eq!(request.packets.len(), 1);
+    server
+        .handle_packet(&request.packets[0])
+        .expect("receive request");
+    let ack = drain_outputs(&mut server);
+    assert_eq!(ack.packets.len(), 1);
+    assert_eq!(ack.timeout, Some(now), "requested response should be ready");
+    client.handle_packet(&ack.packets[0]).expect("receive ACK");
+    assert!(drain_outputs(&mut client).packets.is_empty());
+    server.handle_timeout(now).expect("send response");
+    let response = drain_outputs(&mut server);
+    assert_eq!(response.packets.len(), 1);
+    client
+        .handle_packet(&response.packets[0])
+        .expect("receive response");
+    let output = drain_outputs(&mut client);
+    assert_eq!(output.packets.len(), 1);
+    assert!(output.timeout.expect("no reciprocal update") > now + Duration::from_secs(300));
+    server
+        .handle_packet(&output.packets[0])
+        .expect("receive ACK");
+    assert!(
+        drain_outputs(&mut server).timeout.expect("idle deadline") > now + Duration::from_secs(300)
+    );
+}
+
+#[test]
+fn requested_update_crossing_peer_close_is_answered_once() {
+    for close_first in [false, true] {
+        let (mut client, mut server, now) = connected_with_limits(1, 100);
+        drain_outputs(&mut client);
+        drain_outputs(&mut server);
+        client.send_application_data(b"trigger").expect("trigger");
+        for packet in drain_outputs(&mut client).packets {
+            server.handle_packet(&packet).expect("receive trigger");
+            drain_outputs(&mut server);
+        }
+        client.handle_timeout(now).expect("send request");
+        let request = drain_outputs(&mut client);
+        client.close().expect("close after request");
+        let close = drain_outputs(&mut client);
+        assert_eq!(request.packets.len(), 1);
+        assert_eq!(close.packets.len(), 1);
+        let mut packets = [request.packets[0].as_slice(), close.packets[0].as_slice()];
+        if close_first {
+            packets.reverse();
+        }
+        let mut replies = Vec::new();
+        for packet in packets {
+            server
+                .handle_packet(packet)
+                .expect("receive request or close");
+            replies.extend(drain_outputs(&mut server).packets);
+        }
+        if close_first {
+            server.handle_timeout(now).expect("send pending response");
+            replies.extend(drain_outputs(&mut server).packets);
+        }
+        assert_eq!(replies.len(), 2, "one ACK and one response");
+        for packet in replies {
+            client
+                .handle_packet(&packet)
+                .expect("receive ACK or response");
+            assert!(drain_outputs(&mut client).packets.is_empty());
+        }
+        assert!(
+            drain_outputs(&mut server).timeout.expect("idle deadline")
+                > now + Duration::from_secs(300)
+        );
+    }
+}
+
+#[test]
+fn minimum_limit_key_updates_settle_without_application_traffic() {
+    let _ = env_logger::try_init();
+    for (client_limit, server_limit) in [(1, 1), (100, 1), (1, 100)] {
+        let (mut client, mut server, now) = connected_with_limits(client_limit, server_limit);
+        let (sender, receiver) = if server_limit == 1 {
+            (&mut server, &mut client)
+        } else {
+            (&mut client, &mut server)
+        };
+        let mut packets = drain_outputs(receiver).packets;
+        sender
+            .send_application_data(b"rotate")
+            .expect("trigger update");
+        let mut replies = drain_outputs(sender).packets;
+        let mut received = Vec::new();
+        let mut idle = false;
+        for _ in 0..16 {
+            for packet in replies.drain(..) {
+                receiver
+                    .handle_packet(&packet)
+                    .expect("deliver to receiver");
+                let output = drain_outputs(receiver);
+                received.extend(output.app_data);
+                packets.extend(output.packets);
+            }
+            if drain_outputs(receiver).timeout == Some(now) {
+                receiver.handle_timeout(now).expect("receiver progress");
+                packets.extend(drain_outputs(receiver).packets);
+            }
+            for packet in packets.drain(..) {
+                sender.handle_packet(&packet).expect("deliver to sender");
+                replies.extend(drain_outputs(sender).packets);
+            }
+            if drain_outputs(sender).timeout == Some(now) {
+                sender.handle_timeout(now).expect("sender progress");
+                replies.extend(drain_outputs(sender).packets);
+            }
+            if replies.is_empty() {
+                idle = true;
+                break;
+            }
+        }
+        assert!(
+            idle,
+            "control traffic did not settle, client limit {client_limit}"
+        );
+        assert_eq!(received, [b"rotate".to_vec()]);
+        for endpoint in [&mut *receiver, &mut *sender] {
+            let later = now + Duration::from_secs(30);
+            endpoint.handle_timeout(later).expect("settled timers");
+            let output = drain_outputs(endpoint);
+            assert!(output.packets.is_empty(), "unexpected idle retransmission");
+            assert!(output.timeout.expect("idle deadline") > later + Duration::from_secs(60));
+        }
+        sender
+            .send_application_data(b"after rotation")
+            .expect("send on new keys");
+        let output = drain_outputs(sender);
+        assert_eq!(
+            output.packets[0][0] & 3,
+            0,
+            "sender must rotate once to epoch 4"
+        );
+        receiver
+            .handle_packet(&output.packets[0])
+            .expect("receive on new epoch");
+        assert_eq!(
+            drain_outputs(receiver).app_data,
+            [b"after rotation".to_vec()]
+        );
+    }
+}
+
 /// Losing the first ACK must not strand either peer's KeyUpdate.
 #[test]
 fn dtls13_key_update_retransmission_is_acked_again() {

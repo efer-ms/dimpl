@@ -1,6 +1,10 @@
 # Unreleased
 
-  * Recover missing DTLS 1.3 handshake records on partial ACKs, with MTU-bounded ACKs on the highest available epoch
+  * Stop DTLS 1.3 retries and automatic KeyUpdates after peer close_notify while allowing remaining writes
+  * Send the first DTLS 1.3 ACK immediately when a gap appears, pace repeated ACKs, and re-ACK selective retries after connection
+  * Batch DTLS 1.3 ACKs within MTU and transmit queue limits without acknowledging reordered KeyUpdates before processing
+  * Limit DTLS 1.3 datagrams to 16 records and drain buffered writes in order before close_notify, respecting requested KeyUpdate responses
+  * Schedule DTLS 1.3 KeyUpdate responses on both peers without an idle ACK loop at the minimum encryption limit
   * Prefer server algorithm order by default and honor configured cipher order (breaking) #248
   * Run DTLS 1.3 interop tests against OpenSSL 4.1 #243
   * Send certificate chains and emit peer intermediates before the leaf #241

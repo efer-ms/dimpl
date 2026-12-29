@@ -1291,10 +1291,11 @@ fn dtls13_old_epoch_record_accepted_after_key_update() {
     let client_cert = generate_self_signed_certificate().expect("gen client cert");
     let server_cert = generate_self_signed_certificate().expect("gen server cert");
 
-    // Low limit to trigger KeyUpdate quickly.
+    // With the jittered threshold of 6..=8, the traffic below rotates keys
+    // without evicting epoch 3 from the four retained receive epochs.
     let config = Arc::new(
         Config::builder()
-            .aead_encryption_limit(5)
+            .aead_encryption_limit(8)
             .build()
             .expect("build config"),
     );
@@ -1324,8 +1325,9 @@ fn dtls13_old_epoch_record_accepted_after_key_update() {
     let server_out = drain_outputs(&mut server);
     deliver_packets(&server_out.packets, &mut client);
 
-    // Send enough messages to trigger at least one KeyUpdate (limit=5).
+    // Send enough messages to trigger at least one KeyUpdate.
     let mut server_received = 0;
+    let mut saw_new_epoch = false;
     for i in 0..12 {
         let msg = format!("msg-{}", i);
         client
@@ -1337,6 +1339,7 @@ fn dtls13_old_epoch_record_accepted_after_key_update() {
         for _ in 0..3 {
             client.handle_timeout(now).expect("client timeout");
             let client_out = drain_outputs(&mut client);
+            saw_new_epoch |= client_out.packets.iter().any(|p| p[0] & 0x03 != 3);
             deliver_packets(&client_out.packets, &mut server);
 
             server.handle_timeout(now).expect("server timeout");
@@ -1347,6 +1350,10 @@ fn dtls13_old_epoch_record_accepted_after_key_update() {
         }
     }
 
+    assert!(
+        saw_new_epoch,
+        "client must send on a new epoch before the delayed record"
+    );
     assert_eq!(
         server_received, 12,
         "All regular messages should be received"
