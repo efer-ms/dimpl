@@ -1,5 +1,7 @@
 # Unreleased
 
+  * Fix DTLS 1.3 handshake stall when a selective retransmission regroups fragments of several messages
+  * Only trigger automatic DTLS 1.3 KeyUpdates from application data, so ACKs cannot keep an idle connection rekeying
   * Stop DTLS 1.3 retries and automatic KeyUpdates after peer close_notify while allowing remaining writes
   * Send the first DTLS 1.3 ACK immediately when a gap appears, pace repeated ACKs, and re-ACK selective retries after connection
   * Batch DTLS 1.3 ACKs within MTU and transmit queue limits without acknowledging reordered KeyUpdates before processing

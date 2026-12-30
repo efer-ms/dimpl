@@ -17,7 +17,7 @@ use nom::number::complete::{be_u16, be_u24};
 // defragmentation attempt. This intentionally does not mirror the receive
 // queue's record-count cap; exceeding 50 fragments for one handshake implies
 // pathologically tiny records and is treated as invalid input.
-const MAX_DEFRAGMENT_HANDSHAKES: usize = 50;
+pub const MAX_DEFRAGMENT_HANDSHAKES: usize = 50;
 
 #[derive(Debug, PartialEq, Eq, Default, Clone, Copy)]
 pub struct Header {

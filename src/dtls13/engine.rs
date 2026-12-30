@@ -24,14 +24,13 @@ use crate::dtls13::message::Dtls13Record;
 use crate::dtls13::message::Handshake;
 use crate::dtls13::message::Header;
 use crate::dtls13::message::KeyUpdateRequest;
+use crate::dtls13::message::MAX_DEFRAGMENT_HANDSHAKES;
 use crate::dtls13::message::MessageType;
 use crate::dtls13::message::Sequence;
 use crate::timer::{HandshakeTimers, Timeout, deadline};
 use crate::types::{HashAlgorithm, Random};
 use crate::window::ReplayWindow;
 use crate::{Config, CryptoError, DtlsCertificate, Error, InternalError, Output, SeededRng};
-
-const MAX_DEFRAGMENT_PACKETS: usize = 50;
 
 /// How far past the awaited handshake message a queued fragment may be. The
 /// longest flight has six messages, which puts a peer at most five ahead. The
@@ -964,59 +963,9 @@ impl Engine {
         Ok(())
     }
 
-    pub fn has_complete_handshake(&mut self, wanted: MessageType) -> bool {
-        self.has_complete_handshake_with_seq(wanted, self.peer_handshake_seq_no)
-    }
-
-    fn has_complete_handshake_with_seq(&mut self, wanted: MessageType, expected_seq: u16) -> bool {
-        let mut skip_handled = self
-            .queue_rx
-            .iter()
-            .flat_map(|i| i.records().iter())
-            .skip_while(|r| r.is_handled())
-            .take(MAX_DEFRAGMENT_PACKETS)
-            .flat_map(|r| r.handshakes().iter())
-            .skip_while(|h| h.is_handled())
-            .peekable();
-
-        let maybe_first_handshake = skip_handled.peek();
-
-        let Some(first) = maybe_first_handshake else {
-            return false;
-        };
-
-        if first.header.message_seq != expected_seq {
-            return false;
-        }
-
-        if first.header.msg_type != wanted {
-            return false;
-        }
-
-        let wanted_seq = first.header.message_seq;
-        let wanted_length = first.header.length;
-        let mut last_fragment_end = 0;
-
-        for h in skip_handled {
-            if wanted_seq != h.header.message_seq {
-                continue;
-            }
-
-            // Overlap-tolerant: only reject if there's an actual gap
-            if h.header.fragment_offset > last_fragment_end {
-                return false;
-            }
-            let end = h.header.fragment_offset + h.header.fragment_length;
-            if end > last_fragment_end {
-                last_fragment_end = end;
-            }
-
-            if last_fragment_end == wanted_length {
-                return true;
-            }
-        }
-
-        false
+    pub fn has_complete_handshake(&self, wanted: MessageType) -> bool {
+        let prefix = message_prefix(&self.queue_rx, self.peer_handshake_seq_no);
+        is_complete_message(&prefix) && prefix[0].0.header.msg_type == wanted
     }
 
     pub fn next_handshake(
@@ -1044,31 +993,29 @@ impl Engine {
             return Ok(None);
         }
 
-        let iter = self
-            .queue_rx
-            .iter()
-            .flat_map(|i| i.records().iter())
-            .skip_while(|r| r.is_handled())
-            .flat_map(|r| r.handshakes().iter().map(move |h| (h, r.buffer())))
-            .skip_while(|(h, _)| h.is_handled());
+        let fragments = message_prefix(&self.queue_rx, self.peer_handshake_seq_no);
+        let first = fragments[0].0;
 
         let handshake = if allow_unknown_client_hello_suites {
             Handshake::defragment_allow_unknown_client_hello_suites(
-                iter,
+                fragments.into_iter(),
                 defragment_buffer,
                 self.cipher_suite,
                 Some(&mut self.transcript),
             )
         } else {
             Handshake::defragment(
-                iter,
+                fragments.into_iter(),
                 defragment_buffer,
                 self.cipher_suite,
                 Some(&mut self.transcript),
             )
-        }?;
+        };
+        if first.is_handled() {
+            discard_message(&self.queue_rx, self.peer_handshake_seq_no);
+        }
 
-        Ok(Some(handshake))
+        handshake.map(Some)
     }
 
     /// Like `next_handshake` but does NOT update the transcript hash.
@@ -1082,20 +1029,19 @@ impl Engine {
             return Ok(None);
         }
 
-        let iter = self
-            .queue_rx
-            .iter()
-            .flat_map(|i| i.records().iter())
-            .skip_while(|r| r.is_handled())
-            .flat_map(|r| r.handshakes().iter().map(move |h| (h, r.buffer())))
-            .skip_while(|(h, _)| h.is_handled());
+        let fragments = message_prefix(&self.queue_rx, self.peer_handshake_seq_no);
+        let first = fragments[0].0;
 
         let handshake = Handshake::defragment(
-            iter,
+            fragments.into_iter(),
             defragment_buffer,
             self.cipher_suite,
             None, // no transcript update
-        )?;
+        );
+        if first.is_handled() {
+            discard_message(&self.queue_rx, self.peer_handshake_seq_no);
+        }
+        let handshake = handshake?;
 
         // A reordered KeyUpdate must not be ACKed with the initial handshake.
         // Track a post-handshake record only once its last message is consumed.
@@ -1353,10 +1299,11 @@ impl Engine {
             // Track AEAD encryptions on current application keys
             if epoch >= 3 {
                 self.app_send_record_count += 1;
-                // Count every encryption, but a lone ACK on a fresh epoch must
-                // not recursively request another KeyUpdate at a limit of one.
+                // Every encryption counts, but only application data starts an
+                // update. A KeyUpdate and its ACKs can reach a small limit by
+                // themselves, which would keep an idle connection rekeying.
                 if self.app_send_record_count >= self.aead_encryption_threshold
-                    && (content_type != ContentType::Ack || self.app_send_record_count > 1)
+                    && content_type == ContentType::ApplicationData
                     && !self.peer_write_closed()
                 {
                     self.pending_key_update
@@ -1827,52 +1774,17 @@ impl Engine {
     /// Check if there's a gap in the incoming handshake data that requires
     /// an immediate ACK to help the peer retransmit.
     fn has_gap_in_incoming_handshake(&self) -> bool {
-        let mut skip_handled = self
-            .queue_rx
-            .iter()
-            .flat_map(|i| i.records().iter())
-            .skip_while(|r| r.is_handled())
-            .take(MAX_DEFRAGMENT_PACKETS)
-            .flat_map(|r| r.handshakes().iter())
-            .skip_while(|h| h.is_handled())
-            .peekable();
-
-        let Some(first) = skip_handled.peek() else {
+        let seq = self.peer_handshake_seq_no;
+        let prefix = message_prefix(&self.queue_rx, seq);
+        if is_complete_message(&prefix) {
             return false;
-        };
-
-        // Gap: not seeing the expected message_seq
-        if first.header.message_seq != self.peer_handshake_seq_no {
-            return true;
         }
+        let end = prefix.last().map_or(0, |(h, _)| fragment_end(h));
 
-        // Check for fragment gaps within the expected message
-        let wanted_seq = first.header.message_seq;
-        let wanted_length = first.header.length;
-        let mut last_fragment_end = 0;
-        let mut saw_later_message = false;
-
-        for h in skip_handled {
-            if wanted_seq != h.header.message_seq {
-                saw_later_message |= h.header.message_seq > wanted_seq;
-                continue;
-            }
-            // Overlap-tolerant: only flag a gap if there's an actual gap
-            if h.header.fragment_offset > last_fragment_end {
-                return true;
-            }
-            let end = h.header.fragment_offset + h.header.fragment_length;
-            if end > last_fragment_end {
-                last_fragment_end = end;
-            }
-            if last_fragment_end == wanted_length {
-                return false;
-            }
-        }
-
-        // A later message reveals a missing tail even without a fragment gap
-        // inside the current message. Coalesced records may still fill it above.
-        saw_later_message
+        // Anything past the prefix reveals the gap, including another message
+        // when only the tail of this one is missing.
+        unhandled_handshakes(&self.queue_rx)
+            .any(|(h, _)| h.header.message_seq != seq || h.header.fragment_offset > end)
     }
 
     /// Schedule a handshake ACK if there are received records to acknowledge.
@@ -2643,6 +2555,69 @@ fn jittered_aead_threshold(limit: u64, rng: &mut SeededRng) -> u64 {
     limit - quarter + offset
 }
 
+/// Fragments of one message. Holds one more than assembly accepts, so that
+/// assembly reports the excess.
+type MessageFragments<'a> = ArrayVec<(&'a Handshake, &'a [u8]), { MAX_DEFRAGMENT_HANDSHAKES + 1 }>;
+
+fn unhandled_handshakes(queue: &QueueRx) -> impl Iterator<Item = (&Handshake, &[u8])> {
+    queue
+        .iter()
+        .flat_map(|incoming| incoming.records().iter())
+        .flat_map(|record| record.handshakes().iter().map(|h| (h, record.buffer())))
+        .filter(|(h, _)| !h.is_handled())
+}
+
+/// Collect the queued fragments that cover message `seq` from its start up to
+/// the first gap, in offset order.
+///
+/// The queue is only sorted by the first fragment of each datagram. A selective
+/// retransmission can group fragments differently from the original flight, so
+/// neither offsets nor messages need to be contiguous in queue order.
+fn message_prefix(queue: &QueueRx, seq: u16) -> MessageFragments<'_> {
+    let mut prefix = MessageFragments::new();
+    loop {
+        let end = prefix.last().map(|(h, _)| fragment_end(h));
+        let mut next: Option<(&Handshake, &[u8])> = None;
+        for (h, buffer) in unhandled_handshakes(queue) {
+            if h.header.message_seq == seq
+                && h.header.fragment_offset <= end.unwrap_or(0)
+                && end.is_none_or(|end| fragment_end(h) > end)
+                && next.is_none_or(|(best, _)| fragment_end(h) > fragment_end(best))
+            {
+                next = Some((h, buffer));
+            }
+        }
+        let Some(next) = next else {
+            return prefix;
+        };
+        prefix.push(next);
+        if is_complete_message(&prefix) {
+            return prefix;
+        }
+    }
+}
+
+fn is_complete_message(prefix: &MessageFragments<'_>) -> bool {
+    let (Some((first, _)), Some((last, _))) = (prefix.first(), prefix.last()) else {
+        return false;
+    };
+    fragment_end(last) == first.header.length || prefix.is_full()
+}
+
+fn fragment_end(handshake: &Handshake) -> u32 {
+    handshake.header.fragment_offset + handshake.header.fragment_length
+}
+
+/// Mark every copy of a consumed message, including fragments its assembly did
+/// not need, so that they do not occupy the receive queue.
+fn discard_message(queue: &QueueRx, seq: u16) {
+    for (h, _) in unhandled_handshakes(queue) {
+        if h.header.message_seq == seq {
+            h.set_handled();
+        }
+    }
+}
+
 /// Determine the epoch for a handshake message type.
 ///
 /// In DTLS 1.3, ClientHello and ServerHello are sent as plaintext (epoch 0).
@@ -3272,6 +3247,72 @@ mod tests {
             engine.handle_timeout(delayed).expect("old deadline");
             assert!(engine_packets(&mut engine, delayed).is_empty());
             assert_eq!(engine.poll_timeout(delayed), paced);
+        }
+    }
+
+    #[test]
+    fn regrouped_fragments_assemble_regardless_of_queue_order() {
+        const VERIFY: (MessageType, u16, &[u8]) = (
+            MessageType::CertificateVerify,
+            0,
+            &[4, 3, 0, 8, 1, 2, 3, 4, 5, 6, 7, 8],
+        );
+        const FINISHED: (MessageType, u16, &[u8]) = (MessageType::Finished, 1, &[9; 32]);
+        // Each datagram lists its fragments as (message, start, end). The queue only
+        // sorts datagrams by their first fragment.
+        let groupings = [
+            // The next message sits between two fragments of the first one.
+            vec![
+                vec![(VERIFY, 0, 4), (FINISHED, 0, 16)],
+                vec![(VERIFY, 4, 12), (FINISHED, 16, 32)],
+            ],
+            // A later fragment is queued ahead of the one that precedes it.
+            vec![
+                vec![(VERIFY, 0, 4), (VERIFY, 8, 12)],
+                vec![(VERIFY, 4, 8), (FINISHED, 0, 32)],
+            ],
+            // An overlapping copy is not needed, but must still leave the queue.
+            vec![
+                vec![(VERIFY, 0, 4), (FINISHED, 0, 32)],
+                vec![(VERIFY, 2, 6)],
+                vec![(VERIFY, 4, 12)],
+            ],
+        ];
+        for datagrams in groupings {
+            let mut engine = test_engine();
+            engine.set_cipher_suite(Dtls13CipherSuite::AES_128_GCM_SHA256);
+            let mut record_seq = 0u64;
+            for fragments in datagrams {
+                let mut packet = Vec::new();
+                for ((kind, message_seq, body), start, end) in fragments {
+                    packet.push(ContentType::Handshake.as_u8());
+                    packet.extend_from_slice(&[0xfe, 0xfd, 0, 0]);
+                    packet.extend_from_slice(&record_seq.to_be_bytes()[2..]);
+                    packet.extend_from_slice(&((12 + end - start) as u16).to_be_bytes());
+                    packet.push(kind.as_u8());
+                    packet.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
+                    packet.extend_from_slice(&message_seq.to_be_bytes());
+                    packet.extend_from_slice(&(start as u32).to_be_bytes()[1..]);
+                    packet.extend_from_slice(&((end - start) as u32).to_be_bytes()[1..]);
+                    packet.extend_from_slice(&body[start..end]);
+                    record_seq += 1;
+                }
+                engine.parse_packet(&packet).expect("queue datagram");
+            }
+
+            let mut buffer = Buf::new();
+            for (kind, _, body) in [VERIFY, FINISHED] {
+                assert!(!engine.has_gap_in_incoming_handshake());
+                assert!(engine.has_complete_handshake(kind));
+                engine
+                    .next_handshake(kind, &mut buffer)
+                    .expect("assemble message")
+                    .expect("message is complete");
+                assert_eq!(&buffer[..], body);
+                engine.advance_peer_handshake_seq();
+            }
+            engine.purge_handled_queue_rx();
+            assert!(engine.queue_rx.is_empty(), "consumed fragments remain");
         }
     }
 

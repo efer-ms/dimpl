@@ -19,6 +19,7 @@ mod rcgen {
     mod edge;
     mod fragmentation;
     mod handshake;
+    mod impairment;
     mod key_update;
     mod reorder;
     mod retransmit;

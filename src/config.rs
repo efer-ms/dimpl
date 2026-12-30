@@ -532,8 +532,8 @@ impl ConfigBuilder {
 
     /// Set the maximum number of AEAD encryptions before triggering a KeyUpdate.
     ///
-    /// At a limit of one, a lone DTLS 1.3 ACK counts toward the limit but
-    /// defers the update trigger until the next encryption to avoid an ACK loop.
+    /// DTLS 1.3 ACKs and KeyUpdates count toward the limit, but only sending
+    /// application data triggers an update, so an idle connection never rekeys.
     /// After the peer sends `close_notify`, it cannot acknowledge further
     /// updates. Finish any remaining writes and close the connection promptly.
     ///
